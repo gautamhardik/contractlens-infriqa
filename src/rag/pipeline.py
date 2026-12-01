@@ -73,10 +73,8 @@ class GroundedRAGPipeline:
         res_latency = bundle.resolution_latency_ms
 
         # Step 3: Grounded Answer Synthesis
-        raw_answer, proposed_claims, evidence_map, gen_latency = self.generator.generate_candidate_answer(
-            query=query,
-            bundle=bundle,
-        )
+        cand = self.generator.generate(query=query, bundle=bundle)
+        raw_answer, proposed_claims, evidence_map, gen_latency = cand.answer_text, cand.claims, cand.evidence_map, cand.latency_ms
 
         # Step 4: Independent Claim Verification
         t_ver_start = time.perf_counter()
@@ -86,8 +84,7 @@ class GroundedRAGPipeline:
         )
         ver_latency = (time.perf_counter() - t_ver_start) * 1000.0
 
-        # Step 5: Construct Final Verified Citations
-        # Only attach citations from claims that are SUPPORTED or PARTIALLY_SUPPORTED
+        # Step 5: Citations only from accepted claims
         active_citations: List[EvidenceCitation] = []
         seen_cit_keys = set()
         for res in verification_report.results:
@@ -98,28 +95,11 @@ class GroundedRAGPipeline:
                         active_citations.append(cit)
                         seen_cit_keys.add(key)
 
-        # Overall grounding status
-        has_refusal = (
-            "does not establish" in raw_answer.lower()
-            or "insufficient evidence" in raw_answer.lower()
-            or "no relevant contractual evidence" in raw_answer.lower()
+        from src.rag.generator import definitional_term
+        from src.rag.verifier import decide_grounding_status
+        overall_status, is_insufficient = decide_grounding_status(
+            raw_answer, verification_report, is_definition=definitional_term(query) is not None
         )
-        is_insufficient = (
-            has_refusal
-            or verification_report.insufficient_evidence_claims > 0
-            or (len(proposed_claims) == 0 and (len(raw_answer.strip()) < 30 or "not establish" in raw_answer.lower()))
-        )
-
-        if is_insufficient:
-            overall_status = ClaimVerificationStatus.INSUFFICIENT_EVIDENCE
-        elif verification_report.contradicted_claims > 0:
-            overall_status = ClaimVerificationStatus.CONTRADICTED
-        elif verification_report.unsupported_claims > 0:
-            overall_status = ClaimVerificationStatus.UNSUPPORTED
-        elif verification_report.partially_supported_claims > 0:
-            overall_status = ClaimVerificationStatus.PARTIALLY_SUPPORTED
-        else:
-            overall_status = ClaimVerificationStatus.SUPPORTED
 
         grounded_answer = GroundedAnswer(
             query=query,
@@ -129,6 +109,7 @@ class GroundedRAGPipeline:
             verification_report=verification_report,
             is_insufficient_evidence=is_insufficient,
             grounding_status=overall_status,
+            answer_mode=cand.answer_mode,
         )
 
         total_latency = (time.perf_counter() - start_pipeline) * 1000.0

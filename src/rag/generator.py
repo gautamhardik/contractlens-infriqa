@@ -19,17 +19,29 @@ from src.rag.models import GroundedClaim, GroundedAnswer, ClaimVerificationStatu
 from src.rag.prompts import SYSTEM_GROUNDING_PROMPT, format_evidence_for_prompt, build_rag_user_prompt
 
 
+class LLMUnavailableError(RuntimeError):
+    """Raised by a live provider when no answer could be obtained (network, quota, retired model)."""
+
+
 class BaseLLMProvider(ABC):
     """Abstract interface for LLM synthesis in ContractLens."""
 
+    is_live: bool = True
+
+    @property
+    def name(self) -> str:
+        return type(self).__name__
+
     @abstractmethod
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
+    def generate(self, system_prompt: str, user_prompt: str, purpose: str = "answer") -> str:
         """Generate response string from system and user prompt."""
         pass
 
 
 class FakeLLMProvider(BaseLLMProvider):
     """Deterministic, zero-cost fake provider for unit tests and offline evaluation."""
+
+    is_live = False
 
     def __init__(self, canned_responses: Optional[Dict[str, str]] = None, default_mode: str = "smart_mock"):
         self.canned_responses = canned_responses or {}
@@ -52,7 +64,7 @@ class FakeLLMProvider(BaseLLMProvider):
         "sla": "A Service Level Agreement (SLA) defines the expected quality, uptime, responsiveness, and performance metrics that a service provider must deliver.",
     }
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
+    def generate(self, system_prompt: str, user_prompt: str, purpose: str = "answer") -> str:
         self.call_history.append({"system": system_prompt, "user": user_prompt})
 
         # Check canned responses
@@ -60,16 +72,13 @@ class FakeLLMProvider(BaseLLMProvider):
             if query_key in user_prompt.lower():
                 return resp
 
-        # Check for general contractual acronyms/concepts/definitions
+        # General definitions: only for purely definitional questions such as
+        # "What is an NDA?" or "Define force majeure" - never for questions about a
+        # specific contract ("What is the governing law of the Access MSA?").
         q_text = user_prompt.split("USER QUESTION:")[-1].split("\n")[0].strip().lower() if "USER QUESTION:" in user_prompt else user_prompt.lower()
-        is_definitional = any(w in q_text for w in ["what is a ", "what is an ", "what is ", "what does ", "define ", "meaning of ", "explain "])
-        if is_definitional:
-            for term, definition in self.GENERAL_DEFINITIONS.items():
-                if re.search(rf"\b{re.escape(term)}\b", q_text):
-                    return json.dumps({
-                        "answer": definition,
-                        "claims": []
-                    })
+        term = definitional_term(q_text)
+        if term and term in self.GENERAL_DEFINITIONS:
+            return json.dumps({"answer": self.GENERAL_DEFINITIONS[term], "claims": []})
 
         # Check for unanswerable signals or insufficient evidence
         if "no relevant contractual evidence found" in user_prompt.lower():
@@ -158,6 +167,27 @@ class FakeLLMProvider(BaseLLMProvider):
         })
 
 
+_DEFINITION_PATTERNS = (
+    r"^(?:what\s+is|what's|whats)\s+(?:a|an)\s+(.+?)\??$",
+    r"^(?:what\s+is|what's)\s+(force majeure|indemnification|governing law|indemnity)\??$",
+    r"^define\s+(?:a|an|the)?\s*(.+?)\??$",
+    r"^what\s+does\s+(?:a|an|the)?\s*(.+?)\s+mean\??$",
+    r"^(?:meaning|definition)\s+of\s+(?:a|an|the)?\s*(.+?)\??$",
+)
+
+
+def definitional_term(question: str) -> Optional[str]:
+    """Return the term if `question` only asks for a general definition, else None."""
+    q = re.sub(r"\s+", " ", question.strip().lower())
+    for pat in _DEFINITION_PATTERNS:
+        m = re.match(pat, q)
+        if m:
+            term = m.group(1).strip(" ?.")
+            if len(term.split()) <= 4:
+                return term
+    return None
+
+
 class GeminiLLMProvider(BaseLLMProvider):
     """Production provider using Google Gemini API if GEMINI_API_KEY is available."""
 
@@ -165,9 +195,9 @@ class GeminiLLMProvider(BaseLLMProvider):
         self.model_name = model_name
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
+    def generate(self, system_prompt: str, user_prompt: str, purpose: str = "answer") -> str:
         if not self.api_key:
-            raise ValueError("GEMINI_API_KEY not found in environment.")
+            raise LLMUnavailableError("GEMINI_API_KEY not found in environment.")
 
         # Lazy import google.genai to avoid mandatory external dependency in tests
         try:
@@ -205,7 +235,9 @@ def get_default_llm_provider() -> BaseLLMProvider:
     3. FakeLLMProvider (offline deterministic mode)
     """
     provider_type = os.environ.get("LLM_PROVIDER", "").strip().lower()
-    
+    if provider_type in ("none", "offline", "fake", "deterministic"):
+        return FakeLLMProvider()
+
     if provider_type == "nvidia" or os.environ.get("NVIDIA_API_KEY"):
         try:
             from src.rag.nvidia_provider import NvidiaNIMProvider
@@ -222,114 +254,102 @@ def get_default_llm_provider() -> BaseLLMProvider:
     return FakeLLMProvider()
 
 
+class CandidateAnswer:
+    """Result of answer synthesis (before verification)."""
+
+    __slots__ = ("answer_text", "claims", "evidence_map", "latency_ms", "answer_mode", "provider", "error")
+
+    def __init__(self, answer_text, claims, evidence_map, latency_ms, answer_mode, provider, error=None):
+        self.answer_text = answer_text
+        self.claims = claims
+        self.evidence_map = evidence_map
+        self.latency_ms = latency_ms
+        self.answer_mode = answer_mode  # "llm" | "offline" | "fallback"
+        self.provider = provider
+        self.error = error
+
+
 class GroundedAnswerGenerator:
     """Orchestrates structured LLM answer generation from an EvidenceBundle."""
 
-    def __init__(self, provider: BaseLLMProvider):
+    def __init__(self, provider: BaseLLMProvider, fallback: Optional[BaseLLMProvider] = None):
         self.provider = provider
+        self.fallback = fallback or FakeLLMProvider()
 
     def generate_candidate_answer(
         self,
         query: str,
         bundle: EvidenceBundle,
     ) -> Tuple[str, List[GroundedClaim], Dict[str, EvidenceSpan], float]:
-        """Synthesize candidate answer and proposed claims.
+        """Backward-compatible tuple form of `generate`."""
+        c = self.generate(query, bundle)
+        return c.answer_text, c.claims, c.evidence_map, c.latency_ms
 
-        Returns:
-            (answer_text, proposed_claims, evidence_map, latency_ms)
-        """
+    def generate(self, query: str, bundle: EvidenceBundle) -> CandidateAnswer:
         start_time = time.perf_counter()
-
         formatted_evidence, evidence_map = format_evidence_for_prompt(bundle, query=query)
         user_prompt = build_rag_user_prompt(query, formatted_evidence)
 
-        # Generate response from provider
-        raw_output = self.provider.generate(
-            system_prompt=SYSTEM_GROUNDING_PROMPT,
-            user_prompt=user_prompt
-        )
-
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-        # Parse structured output safely
-        answer_text = ""
-        claims: List[GroundedClaim] = []
-
+        mode = "llm" if getattr(self.provider, "is_live", True) else "offline"
+        error = None
         try:
-            # Handle potential markdown fencing
-            cleaned_json = raw_output.strip()
-            if cleaned_json.startswith("```"):
-                cleaned_json = cleaned_json.split("\n", 1)[1]
-                cleaned_json = cleaned_json.rsplit("```", 1)[0]
-            parsed = json.loads(cleaned_json)
+            raw_output = self.provider.generate(SYSTEM_GROUNDING_PROMPT, user_prompt)
+        except Exception as e:  # live LLM unavailable: answer extractively and say so
+            error = f"{type(e).__name__}: {e}"[:300]
+            mode = "fallback"
+            raw_output = self.fallback.generate(SYSTEM_GROUNDING_PROMPT, user_prompt)
 
-            answer_text = parsed.get("answer", "").strip()
-            raw_claims = parsed.get("claims", [])
+        answer_text, claims = parse_answer_payload(raw_output)
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        return CandidateAnswer(answer_text, claims, evidence_map, latency_ms, mode,
+                               getattr(self.provider, "name", type(self.provider).__name__), error)
 
-            for idx, c in enumerate(raw_claims, start=1):
-                if isinstance(c, dict):
-                    text = c.get("text", "").strip()
-                    eids = c.get("evidence_ids", [])
-                elif isinstance(c, str):
-                    text = c.strip()
-                    eids = re.findall(r"\[(E\d+)\]", text)
-                else:
-                    continue
 
-                if text:
-                    # Clean brackets if user passed raw E1 or [E1]
-                    clean_eids = [e.replace("[", "").replace("]", "").upper() for e in eids]
-                    claims.append(
-                        GroundedClaim(
-                            claim_id=f"claim_{idx}",
-                            text=text,
-                            evidence_ids=clean_eids,
-                        )
-                    )
+def parse_answer_payload(raw_output: str) -> Tuple[str, List[GroundedClaim]]:
+    """Parse the model's JSON answer; tolerate fences, preambles and truncation."""
+    answer_text = ""
+    claims: List[GroundedClaim] = []
+    parsed = None
+    try:
+        from src.rag.nvidia_provider import extract_json_object
+        obj = extract_json_object(raw_output, required_key="answer")
+        if obj:
+            parsed = json.loads(obj)
+    except Exception:
+        parsed = None
 
-            # If LLM generated answer citing [E...] inline but returned empty or sparse claims array,
-            # automatically derive claims from sentences containing evidence tags
-            if not claims and answer_text:
-                sentences = re.split(r"(?<=[.!?])\s+", answer_text)
-                for s_idx, sent in enumerate(sentences, start=1):
-                    inline_eids = re.findall(r"\[(E\d+)\]", sent)
-                    if inline_eids:
-                        claims.append(
-                            GroundedClaim(
-                                claim_id=f"claim_{s_idx}",
-                                text=sent.strip(),
-                                evidence_ids=[e.upper() for e in set(inline_eids)],
-                            )
-                        )
-        except Exception as e:
-            # Fallback if model output is malformed or unclosed JSON
-            raw = raw_output.strip()
-            ans_match = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
-            if ans_match:
-                try:
-                    answer_text = json.loads(f'"{ans_match.group(1)}"')
-                except Exception:
-                    answer_text = ans_match.group(1).replace('\\"', '"').replace('\\n', '\n')
+    if isinstance(parsed, dict):
+        answer_text = str(parsed.get("answer", "")).strip()
+        for idx, c in enumerate(parsed.get("claims", []) or [], start=1):
+            if isinstance(c, dict):
+                text = str(c.get("text", "")).strip()
+                eids = c.get("evidence_ids", []) or []
+            elif isinstance(c, str):
+                text = c.strip()
+                eids = re.findall(r"\[(E\d+)\]", text)
             else:
-                answer_text = raw
+                continue
+            if text:
+                clean = [str(e).replace("[", "").replace("]", "").strip().upper() for e in eids if str(e).strip()]
+                claims.append(GroundedClaim(claim_id=f"claim_{idx}", text=text, evidence_ids=clean))
+    else:
+        raw = (raw_output or "").strip()
+        m = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+        if m:
+            try:
+                answer_text = json.loads(f'"{m.group(1)}"')
+            except Exception:
+                answer_text = m.group(1).replace('\\"', '"').replace("\\n", "\n")
+        else:
+            answer_text = raw
 
-            # Derive claims from sentences containing evidence tags
-            if answer_text:
-                sentences = re.split(r"(?<=[.!?])\s+", answer_text)
-                for s_idx, sent in enumerate(sentences, start=1):
-                    inline_eids = re.findall(r"\[(E\d+)\]", sent)
-                    if inline_eids:
-                        claims.append(
-                            GroundedClaim(
-                                claim_id=f"claim_{s_idx}",
-                                text=sent.strip(),
-                                evidence_ids=[e.upper() for e in set(inline_eids)],
-                            )
-                        )
+    # Claims cited inline only ("... [E2]") when the claims array is missing
+    if not claims and answer_text:
+        for s_idx, sent in enumerate(re.split(r"(?<=[.!?])\s+", answer_text), start=1):
+            inline = re.findall(r"\[(E\d+)\]", sent)
+            if inline:
+                claims.append(GroundedClaim(claim_id=f"claim_{s_idx}", text=re.sub(r"\s*\[E\d+\]", "", sent).strip(),
+                                            evidence_ids=sorted({e.upper() for e in inline})))
 
-        # Clean dangling prompt tags like [E1] or [E12] from the final answer text so it reads naturally
-        # The frontend renders exact interactive verified citation pills (§ Clause · p.X) directly beneath the message
-        if answer_text:
-            answer_text = re.sub(r"\s*\[E\d+\]", "", answer_text).strip()
-
-        return answer_text, claims, evidence_map, latency_ms
+    answer_text = re.sub(r"\s*\[E\d+\]", "", answer_text or "").strip()
+    return answer_text, claims

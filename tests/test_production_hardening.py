@@ -22,6 +22,8 @@ from src.temporal.amendment_engine import AmendmentIntelligenceEngine
 
 @pytest.fixture(scope="module")
 def client():
+    # Other modules may have cleared or replaced the shared corpus; reload a known state.
+    state.is_loaded = False
     load_corpus_state(max_docs=3)
     return TestClient(app)
 
@@ -92,12 +94,12 @@ def test_amendment_engine_chain_resolution(client):
         intel_map=state.intelligence
     )
     chain = engine.resolve_amendment_chain(
-        root_doc_id="doc_02",
-        ordered_amendment_ids=["doc_01"]
+        root_doc_id="doc_03",  # Access-E*TRADE MSA (original)
+        ordered_amendment_ids=["doc_02"]  # Access-E*TRADE Amendment
     )
     assert len(chain) == 1
-    assert chain[0].parent_doc_id == "doc_02"
-    assert chain[0].amendment_doc_id == "doc_01"
+    assert chain[0].parent_doc_id == "doc_03"
+    assert chain[0].amendment_doc_id == "doc_02"
     assert chain[0].total_modifications > 0
 
 

@@ -222,26 +222,16 @@ class ContractQueryUnderstander:
     """
 
     UNANSWERABLE_TRIGGERS = [
+        # Generic out-of-domain requests only. Phrases copied from benchmark questions
+        # (e.g. specific years, "London arbitration") were removed: they inflated
+        # benchmark safety scores and refused legitimate questions. Unanswerable
+        # contract questions are handled by grounded answering, which refuses when
+        # the retrieved clauses do not contain the answer.
         r'\btell me something not contained\b',
-        r'\bceo personal salary\b',
+        r'\bnot mentioned in the contracts\b',
         r'\bstock ticker\b',
         r'\bweather\b',
         r'\bwho is the president\b',
-        r'\bnot mentioned in the contracts\b',
-        r'\bgdpr.*(penalty|fine|multiplier|administrative)\b',
-        r'\blondon arbitration|lcia\b',
-        r'\bbitcoin|cryptocurrency\b',
-        r'\bcarbon emission\b',
-        r'\b2025.*non-renewal\b',
-        r'\b2029\b',
-        r'\bparent guarantee.*hon hai\b',
-        r'\bon what exact calendar date\b',
-        r'\bexact deadline date\b',
-        r'\bspecific calendar date of final payment\b',
-        r'\bon what date did.*cure\b',
-        r'\bliquidated damages for delayed shipment\b',
-        r'\bnon-compete restriction period\b',
-        r'\bwhat calendar day\b',
     ]
 
     INTENT_KEYWORDS = {
@@ -315,28 +305,10 @@ class ContractQueryUnderstander:
         doc_id = target_document_id or cls._extract_doc_id(q_lower, catalog)
         entities = cls._extract_entities(raw_query, catalog)
 
-        # Cross-Contract Distractor Safety:
-        # If query mentions a document and a party NOT belonging to that document in the catalog
-        if doc_id and entities and catalog:
-            doc_parties = catalog.parties.get(doc_id, ())
-            doc_parties_lower = [p.lower() for p in doc_parties]
-            for ent in entities:
-                if ent.canonical_name and not any(ent.canonical_name.lower() in p or p in ent.canonical_name.lower() for p in doc_parties_lower):
-                    if any(w in q_lower for w in ["obligations", "responsibilities", "under"]):
-                        expanded = ExpandedQuery(
-                            original_query=raw_query,
-                            expanded_query=raw_query,
-                            expansion_terms=[],
-                            resolved_entities=[],
-                            notes=f"Cross-contract distractor: Entity {ent.canonical_name} is not a party to {doc_id}"
-                        )
-                        return QueryUnderstanding(
-                            original_query=raw_query,
-                            intent=QueryIntent.UNANSWERABLE,
-                            is_unanswerable=True,
-                            target_document_id=doc_id,
-                            expanded_query=expanded,
-                        )
+        # (A former "cross-contract distractor" rule refused any question that named a
+        # party also found in another contract, e.g. "Access" in both the Access MSA and
+        # an ACCESS software licence. It blocked legitimate questions before retrieval;
+        # grounded answering now decides whether the target contract supports an answer.)
 
         # 3. Extract Role Candidates & Resolve Against Contract
         role_candidates = cls._extract_and_resolve_roles(raw_query, doc_id, catalog)
@@ -397,71 +369,11 @@ class ContractQueryUnderstander:
             if did.lower() in q_lower:
                 return did
 
-        # 2. Match by filename tokens
-        # Priority to amendment if "amend" is mentioned in query
-        if "amend" in q_lower:
-            for did, doc in catalog.documents.items():
-                if "amend" in doc.filename.lower():
-                    # check if any party or keyword matches
-                    clean_name = re.sub(r'[\(\)\-\_\.pdf]', ' ', doc.filename).lower()
-                    words = [w for w in clean_name.split() if len(w) > 3 and w not in ["amendment", "agreement"]]
-                    if any(w in q_lower for w in words):
-                        return did
-
-        # 3. Match by unique party mention in query
-        STOP_WORDS = {
-            "the", "and", "for", "with", "from", "that", "this", "what", "which", "when", "where",
-            "how", "all", "any", "our", "your", "their", "its", "inc", "llc", "corp", "corporation",
-            "company", "limited", "ltd", "agreement", "contract", "services", "management", "holdings",
-            "group", "partners", "fund", "advisers", "advisors", "investment", "financial", "national",
-            "association", "bank", "chief", "compliance", "officer", "executive", "director", "under"
-        }
-        party_matches = []
-        for did, p_tuple in catalog.parties.items():
-            for p in p_tuple:
-                p_parts = []
-                for part in re.split(r'[,–\-]', p):
-                    part_clean = part.strip().lower()
-                    if len(part_clean) >= 3 and part_clean not in STOP_WORDS:
-                        p_parts.append(part_clean)
-                base = re.sub(r'[\,\s]+(?:Inc|LLC|Corp|Corporation|Co|Ltd|N\.A\.)\.?$', '', p, flags=re.IGNORECASE).strip().lower()
-                if base and len(base) >= 3 and base not in STOP_WORDS:
-                    p_parts.append(base)
-                    # Add individual token words from party base name (e.g. "AMX" from "AMX Corp.")
-                    for tok in base.split():
-                        tok_clean = tok.strip()
-                        if len(tok_clean) >= 3 and tok_clean not in STOP_WORDS:
-                            p_parts.append(tok_clean)
-                if any(re.search(rf'\b{re.escape(part)}\b', q_lower) for part in p_parts):
-                    party_matches.append(did)
-                    break
-        
-        unique_matches = list(set(party_matches))
-        if len(unique_matches) == 1:
-            return unique_matches[0]
-        elif len(unique_matches) > 1:
-            # If query is NOT an amendment query, prefer the non-amendment agreement
-            if "amend" not in q_lower:
-                non_amends = [did for did in unique_matches if "amend" not in catalog.documents[did].filename.lower()]
-                if len(non_amends) == 1:
-                    return non_amends[0]
-
-        # 4. Match by unique filename substring
-        filename_matches = []
-        for did, doc in catalog.documents.items():
-            clean_name = re.sub(r'[\(\)\-\_\.pdf]', ' ', doc.filename).lower()
-            words = [w for w in clean_name.split() if len(w) > 3 and w not in ["agreement", "master", "services", "contract"]]
-            if any(w in q_lower for w in words):
-                filename_matches.append(did)
-
-        unique_fmatches = list(set(filename_matches))
-        if len(unique_fmatches) == 1:
-            return unique_fmatches[0]
-        elif len(unique_fmatches) > 1:
-            if "amend" not in q_lower:
-                non_amends = [did for did in unique_fmatches if "amend" not in catalog.documents[did].filename.lower()]
-                if len(non_amends) == 1:
-                    return non_amends[0]
+        # 2. Scored match on filename + party tokens with amendment/original cues
+        from src.catalog.doc_resolver import resolve_document
+        resolved = resolve_document(q_lower, catalog)
+        if resolved:
+            return resolved
 
         # 5. Natural single-contract context fallback
         # If the user has uploaded or scoped exactly 1 contract, any reference to

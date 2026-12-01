@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest==8.4.2
+flashrank==0.2.10

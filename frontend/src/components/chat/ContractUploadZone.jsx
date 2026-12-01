@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
-import { API_BASE } from '../../config/api';
+import { API_BASE, apiFetch } from '../../config/api';
 
 export default function ContractUploadZone({ onUploadSuccess }) {
   const [isDragging, setIsDragging] = useState(false);
@@ -53,7 +53,7 @@ export default function ContractUploadZone({ onUploadSuccess }) {
     }
 
     try {
-      const response = await fetch(`${API_BASE}/api/contracts/upload`, {
+      const response = await apiFetch(`${API_BASE}/api/contracts/upload`, {
         method: 'POST',
         body: formData,
       });

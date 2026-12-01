@@ -119,14 +119,17 @@ class AgentExecutor:
                     total_latency_ms=total_lat,
                     total_tool_calls=len(steps)
                 )
+                # Structured comparison built from extracted facts: it is only "supported"
+                # when it carries citations to the source clauses.
+                cmp_citations = list(res.citations or [])
                 return AgentResponse(
                     query=query,
                     answer=res.output["answer"],
-                    grounding_status=ClaimVerificationStatus.SUPPORTED,
-                    citations=[],
+                    grounding_status=ClaimVerificationStatus.SUPPORTED if cmp_citations else ClaimVerificationStatus.UNSUPPORTED,
+                    citations=cmp_citations,
                     trace=trace,
                     is_insufficient_evidence=False,
-                    metadata={"total_steps": len(steps), "comparison": True}
+                    metadata={"total_steps": len(steps), "comparison": True, "answer_mode": "structured"}
                 )
 
             # Check specific tool outputs
@@ -197,8 +200,26 @@ class AgentExecutor:
             steps.append(AgentStep(step_number=step_number, tool_call=call, result=res))
             step_number += 1
 
-        # Synthesize final answer via build_grounded_answer tool
-        grounding_bundle = active_bundle
+        # Synthesize final answer via build_grounded_answer tool.
+        # Merge structured-fact spans (details, obligations, timeline, graph) with
+        # retrieved clause spans; previously the structured spans were dropped
+        # whenever a search had also run.
+        grounding_bundle = None
+        if active_bundle is not None:
+            seen_blocks = set()
+            merged_spans = []
+            bundle_span_ids = {id(sp) for sp in active_bundle.evidence_spans}
+            structured = [sp for sp in accumulated_spans if id(sp) not in bundle_span_ids]
+            for sp in structured + list(active_bundle.evidence_spans):
+                key = (sp.document_id, sp.page_number, sp.block_id)
+                if key in seen_blocks:
+                    continue
+                seen_blocks.add(key)
+                merged_spans.append(sp)
+            grounding_bundle = active_bundle.model_copy(update={
+                "evidence_spans": merged_spans,
+                "total_spans": len(merged_spans),
+            })
         if not grounding_bundle:
             # Assemble bundle from accumulated spans and citations
             grounding_bundle = EvidenceBundle(
@@ -207,7 +228,7 @@ class AgentExecutor:
                 evidence_spans=accumulated_spans,
                 citations=accumulated_citations,
                 validation_reports=[],
-                is_fully_valid=True,
+                is_fully_valid=bool(accumulated_spans) and all(c.is_valid for c in accumulated_citations),
                 total_spans=len(accumulated_spans),
                 valid_citations_count=len(accumulated_citations)
             )
@@ -241,7 +262,11 @@ class AgentExecutor:
                 trace=trace,
                 verification_report=final_grounded.verification_report,
                 is_insufficient_evidence=final_grounded.is_insufficient_evidence,
-                metadata={"total_steps": len(steps)}
+                metadata={
+                    "total_steps": len(steps),
+                    "answer_mode": final_grounded.answer_mode,
+                    **{k: v for k, v in (ground_res.metadata or {}).items() if k in ("provider", "llm_error", "generation_latency_ms")},
+                }
             )
         else:
             return AgentResponse(

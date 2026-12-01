@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      CONTRACTLENS_ENV: production
+      CONTRACTLENS_CORS_ORIGINS: ${CONTRACTLENS_CORS_ORIGINS:-http://localhost:5173}
+    ports:
+      - "8000:8000"
+    volumes:
+      # Uploaded contracts and the embedding cache survive restarts and redeploys.
+      - contractlens-uploads:/app/Data/uploads
+    restart: unless-stopped
+volumes:
+  contractlens-uploads:

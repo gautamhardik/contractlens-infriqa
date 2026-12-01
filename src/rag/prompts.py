@@ -45,33 +45,54 @@ def format_evidence_for_prompt(bundle: EvidenceBundle, query: str = "") -> Tuple
     evidence_text_blocks = []
     evidence_map: Dict[str, EvidenceSpan] = {}
 
-    # Rank spans by keyword relevance to the user query so the most informative clauses appear in top 8
-    import re
-    q_words = set(w.lower() for w in re.findall(r"\b[a-zA-Z]{3,}\b", query) if w.lower() not in {"what", "which", "when", "where", "how", "the", "and", "for", "with", "this", "that", "contract", "agreement", "clause"})
-    
-    def score_span(s: EvidenceSpan) -> int:
-        text_lower = (s.raw_text + " " + (s.section_title or "")).lower()
-        return sum(1 for kw in q_words if kw in text_lower)
+    # Evidence is grouped per retrieved passage (chunk). Sending individual lines
+    # lost facts whose line shares no words with the question (e.g. "$2,000,000 each
+    # occurrence" under a "General Liability" heading). Structured-fact spans (no
+    # chunk) stay as single items and come first. Each item keeps the provenance
+    # of its first block; the verifier checks claims against the full item text.
+    MAX_ITEMS, MAX_ITEM_CHARS, MAX_TOTAL_CHARS = 10, 3000, 18000
+    groups: "Dict[str, List[EvidenceSpan]]" = {}
+    order: List[str] = []
+    for i, sp in enumerate(bundle.evidence_spans):
+        key = (sp.metadata or {}).get("source_chunk_id") or f"_single_{i}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(sp)
 
-    if q_words:
-        scored_spans = sorted(bundle.evidence_spans, key=score_span, reverse=True)
-    else:
-        scored_spans = bundle.evidence_spans
+    # Slot allocation: retrieved passages are the most query-specific, so the first
+    # slots go to them; structured facts (extracted obligations, metadata) are capped
+    # so a long obligation list cannot crowd out the clause that answers the question.
+    passages = [k for k in order if not k.startswith("_single_")]
+    singles = [k for k in order if k.startswith("_single_")]
+    MAX_SINGLES, LEAD_PASSAGES = 3, 4
+    order = passages[:LEAD_PASSAGES] + singles[:MAX_SINGLES] + passages[LEAD_PASSAGES:]
 
-    # Focus on the top 8 most salient evidence spans to keep model focused and prevent token runouts
-    salient_spans = scored_spans[:8]
-    for idx, span in enumerate(salient_spans, start=1):
-        eid = f"E{idx}"
-        evidence_map[eid] = span
-
-        sec_str = f" | Section: {span.section_number}" if span.section_number else ""
-        title_str = f" ({span.section_title})" if span.section_title else ""
-        header = f"[{eid}] Document: {span.filename} | Page: {span.page_number}{sec_str}{title_str}"
-        
-        # Sanitize text to avoid prompt confusion
-        cleaned_text = span.raw_text.strip().replace("\r\n", "\n")
-        block = f"{header}\n{cleaned_text}\n"
-        evidence_text_blocks.append(block)
+    evidence_text_blocks: List[str] = []
+    evidence_map: Dict[str, EvidenceSpan] = {}
+    total = 0
+    for key in order:
+        if len(evidence_map) >= MAX_ITEMS or total >= MAX_TOTAL_CHARS:
+            break
+        spans = sorted(groups[key], key=lambda x: (x.page_number, x.reading_order))
+        text = "\n".join(x.raw_text.strip() for x in spans if x.raw_text and x.raw_text.strip())
+        text = text[:MAX_ITEM_CHARS]
+        if not text:
+            continue
+        first = spans[0]
+        pages = sorted({x.page_number for x in spans})
+        merged = first.model_copy(update={
+            "raw_text": text,
+            "normalized_text": text,
+            "metadata": {**(first.metadata or {}), "merged_block_ids": [x.block_id for x in spans]},
+        })
+        eid = f"E{len(evidence_map) + 1}"
+        evidence_map[eid] = merged
+        sec_str = f" | Section: {first.section_number}" if first.section_number else ""
+        title_str = f" ({first.section_title})" if first.section_title else ""
+        page_str = f"{pages[0]}" if len(pages) == 1 else f"{pages[0]}-{pages[-1]}"
+        evidence_text_blocks.append(f"[{eid}] Document: {first.filename} | Page: {page_str}{sec_str}{title_str}\n{text}\n")
+        total += len(text)
 
     formatted_text = "\n".join(evidence_text_blocks)
     return formatted_text, evidence_map

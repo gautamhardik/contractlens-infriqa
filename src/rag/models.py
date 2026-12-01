@@ -22,6 +22,7 @@ class ClaimVerificationStatus(str, Enum):
     UNSUPPORTED = "unsupported"
     CONTRADICTED = "contradicted"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    GENERAL_KNOWLEDGE = "general_knowledge"  # definition of a term, not a claim about a contract
 
 
 class GroundedClaim(BaseModel):
@@ -71,7 +72,8 @@ class GroundedAnswer(BaseModel):
     citations: List[EvidenceCitation] = Field(default_factory=list)
     verification_report: VerificationReport
     is_insufficient_evidence: bool = False
-    grounding_status: ClaimVerificationStatus = ClaimVerificationStatus.SUPPORTED
+    grounding_status: ClaimVerificationStatus = ClaimVerificationStatus.UNSUPPORTED
+    answer_mode: str = "llm"  # llm | offline | fallback | structured
 
 
 class RAGResponse(BaseModel):

@@ -1,215 +1,191 @@
-"""NVIDIA NIM LLM Provider for ContractLens.
+"""NVIDIA NIM LLM provider for ContractLens.
 
-Integrates with NVIDIA NIM endpoints (specifically nvidia/nemotron-3-super-120b-a12b)
-providing:
-- Strictly formatted JSON grounded answers matching the system grounding prompt schema.
-- Exponential backoff retry logic for resilience against transient errors.
-- Automatic fallback to deterministic extraction if network, credits, or limits fail.
+Failures are surfaced, not hidden: `generate` raises LLMUnavailableError and
+callers decide how to degrade (the answer generator marks such answers
+`answer_mode="fallback"`, and the fallback rate is exported as a metric).
+The previous version silently switched to the offline extractive provider on any
+error, which hid a retired model (HTTP 410) for weeks.
+
+Environment:
+- NVIDIA_API_KEY             required
+- NVIDIA_MODEL_NAME          default: nvidia/nemotron-3.5-super-vl-120b-a12b
+- NVIDIA_TIMEOUT_SECONDS     default 45
+- NVIDIA_MAX_TOKENS          default 1500
 """
 
 from __future__ import annotations
 
-import os
-import re
 import json
 import logging
+import os
+import re
+import threading
 import time
-import urllib.request
 import urllib.error
-from typing import Optional, Dict, Any
+import urllib.request
+from typing import Any, Dict, Optional
 
-from src.rag.generator import BaseLLMProvider, FakeLLMProvider
+from src.rag.generator import BaseLLMProvider, LLMUnavailableError
 
 logger = logging.getLogger("contractlens.nvidia")
 
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+
+def _metrics():
+    try:
+        from src.api.observability import metrics
+        return metrics
+    except Exception:  # observability is optional for offline tools/tests
+        return None
+
+
+def extract_json_object(text: str, required_key: Optional[str] = None) -> Optional[str]:
+    """Return the first balanced JSON object in `text` (optionally containing `required_key`)."""
+    cleaned = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    start = cleaned.find("{")
+    while start != -1:
+        depth, in_str, esc = 0, False, False
+        for i in range(start, len(cleaned)):
+            c = cleaned[i]
+            if esc:
+                esc = False
+                continue
+            if c == "\\":
+                esc = True
+                continue
+            if c == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = cleaned[start:i + 1]
+                    try:
+                        parsed = json.loads(candidate)
+                        if isinstance(parsed, dict) and (required_key is None or required_key in parsed):
+                            return candidate
+                    except json.JSONDecodeError:
+                        pass
+                    break
+        start = cleaned.find("{", start + 1)
+    return None
+
 
 class NvidiaNIMProvider(BaseLLMProvider):
-    """Production provider communicating with NVIDIA NIM inference endpoints."""
+    """Chat-completions client for NVIDIA NIM with retries and telemetry."""
 
-    DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b"
-    ENDPOINT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+    DEFAULT_MODEL = DEFAULT_MODEL
+    ENDPOINT_URL = f"{BASE_URL}/chat/completions"
+
+    _model_check_lock = threading.Lock()
+    _model_check: Dict[str, Any] = {}
 
     def __init__(
         self,
         api_key: Optional[str] = None,
         model_name: Optional[str] = None,
-        timeout_seconds: float = 12.0,
+        timeout_seconds: Optional[float] = None,
         max_retries: int = 2,
-        fallback_provider: Optional[BaseLLMProvider] = None,
+        max_tokens: Optional[int] = None,
+        fallback_provider: Optional[BaseLLMProvider] = None,  # accepted for backward compatibility; unused
     ):
         self.api_key = api_key or os.environ.get("NVIDIA_API_KEY", "")
-        self.model_name = model_name or os.environ.get("NVIDIA_MODEL_NAME", self.DEFAULT_MODEL)
-        self.timeout_seconds = timeout_seconds
-        self.max_retries = max_retries
-        self.fallback = fallback_provider or FakeLLMProvider()
+        self.model_name = model_name or os.environ.get("NVIDIA_MODEL_NAME") or DEFAULT_MODEL
+        self.timeout_seconds = float(timeout_seconds or os.environ.get("NVIDIA_TIMEOUT_SECONDS", "45"))
+        self.max_tokens = int(max_tokens or os.environ.get("NVIDIA_MAX_TOKENS", "1500"))
+        self.max_retries = max(1, max_retries)
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        """Call NVIDIA NIM chat completions and return the synthesized JSON string.
+    @property
+    def name(self) -> str:
+        return f"nvidia:{self.model_name}"
 
-        Falls back seamlessly to deterministic extraction if the API is unconfigured
-        or encounters network / quota errors.
-        """
-        if not self.api_key:
-            logger.info("NVIDIA_API_KEY not configured. Falling back to deterministic provider.")
-            return self.fallback.generate(system_prompt, user_prompt)
-
-        # Add concise prompt suffix to guarantee strict JSON output without trailing thoughts
-        enforced_system = (
-            system_prompt
-            + "\n\nCRITICAL INSTRUCTION: Output ONLY valid JSON starting with '{' and ending with '}'. "
-            "Do NOT write any thinking process, reasoning, scratchpad, or preamble before the JSON. "
-            "Your first character MUST be '{'."
+    def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            self.ENDPOINT_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
         )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def generate(self, system_prompt: str, user_prompt: str, purpose: str = "answer") -> str:
+        if not self.api_key:
+            raise LLMUnavailableError("NVIDIA_API_KEY is not configured.")
+
         payload = {
             "model": self.model_name,
             "messages": [
-                {"role": "system", "content": enforced_system},
-                {"role": "user", "content": user_prompt + "\n\nCRITICAL: Begin your response with '{' immediately without any thinking:"},
+                {"role": "system", "content": system_prompt + "\n\nOutput ONLY one valid JSON object. Your first character must be '{'."},
+                {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.0,
-            "max_tokens": 4096,
+            "max_tokens": self.max_tokens,
         }
-
-        req_data = json.dumps(payload).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-
-        last_exception = None
+        m = _metrics()
+        last_error = "unknown error"
         for attempt in range(1, self.max_retries + 1):
+            t0 = time.perf_counter()
             try:
-                req = urllib.request.Request(self.ENDPOINT_URL, data=req_data, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                    if resp.status == 200:
-                        body = json.loads(resp.read().decode("utf-8"))
-                        choices = body.get("choices", [])
-                        if choices:
-                            msg_obj = choices[0].get("message", {})
-                            content = msg_obj.get("content") or ""
-                            # If content is empty or incomplete but reasoning_content exists
-                            if not content and "reasoning_content" in msg_obj:
-                                content = msg_obj.get("reasoning_content") or ""
-                            cleaned = content.strip()
-                            
-                            # Find valid JSON object containing "answer" using first balanced { ... }
-                            if "{" in cleaned and "}" in cleaned:
-                                start_idx = cleaned.find("{")
-                                while start_idx != -1:
-                                    depth = 0
-                                    in_str = False
-                                    esc = False
-                                    for i in range(start_idx, len(cleaned)):
-                                        c = cleaned[i]
-                                        if esc:
-                                            esc = False
-                                            continue
-                                        if c == '\\':
-                                            esc = True
-                                            continue
-                                        if c == '"':
-                                            in_str = not in_str
-                                            continue
-                                        if not in_str:
-                                            if c == '{':
-                                                depth += 1
-                                            elif c == '}':
-                                                depth -= 1
-                                                if depth == 0:
-                                                    candidate = cleaned[start_idx:i+1]
-                                                    try:
-                                                        parsed = json.loads(candidate)
-                                                        if isinstance(parsed, dict) and "answer" in parsed:
-                                                            return candidate
-                                                    except json.JSONDecodeError:
-                                                        pass
-                                                    break
-                                    start_idx = cleaned.find("{", start_idx + 1)
-
-                            # Markdown code fences
-                            if "```json" in cleaned:
-                                target_block = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
-                                try:
-                                    json.loads(target_block)
-                                    return target_block
-                                except json.JSONDecodeError:
-                                    pass
-                            elif cleaned.startswith("```"):
-                                cleaned = cleaned.split("\n", 1)[1]
-                                cleaned = cleaned.rsplit("```", 1)[0].strip()
-
-                            try:
-                                json.loads(cleaned)
-                                return cleaned
-                            except json.JSONDecodeError:
-                                # If JSON was truncated while generating answer, extract whatever was written in "answer": "..."
-                                ans_match = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)', cleaned)
-                                if ans_match:
-                                    raw_val = ans_match.group(1)
-                                    # Decode unicode and escaped characters
-                                    try:
-                                        decoded_val = json.loads(f'"{raw_val}"')
-                                    except Exception:
-                                        decoded_val = raw_val.replace('\\"', '"').replace('\\n', '\n')
-                                    return json.dumps({
-                                        "answer": decoded_val.strip(),
-                                        "claims": []
-                                    })
-
-                                # Strip internal chain-of-thought / scratchpad if model output reasoning before answer
-                                answer_text = cleaned
-                                
-                                # Check for common conclusion or answer markers
-                                markers = [
-                                    "**Answer:**", "Answer:", "### Answer", "**Summary:**",
-                                    "In summary,", "Therefore,", "Thus,", "To answer your question:",
-                                    "Let's craft answer:", "So answer:"
-                                ]
-                                for marker in markers:
-                                    if marker in answer_text:
-                                        answer_text = answer_text.split(marker, 1)[1].strip()
-                                        break
-                                else:
-                                    # If the output starts with reasoning markers, strip leading reasoning lines
-                                    lines = [l for l in answer_text.split("\n") if l.strip()]
-                                    clean_lines = []
-                                    skipping_reasoning = True
-                                    for line in lines:
-                                        l_low = line.lower()
-                                        if skipping_reasoning:
-                                            if (l_low.startswith("we need to") or
-                                                l_low.startswith("let's") or
-                                                l_low.startswith("list of evidence") or
-                                                l_low.startswith("from evidence") or
-                                                l_low.startswith("[e") and ("not relevant" in l_low or "maybe heading" in l_low or "page:" in l_low)):
-                                                continue
-                                            else:
-                                                skipping_reasoning = False
-                                                clean_lines.append(line)
-                                        else:
-                                            clean_lines.append(line)
-                                    if clean_lines:
-                                        answer_text = "\n\n".join(clean_lines)
-
-                                return json.dumps({
-                                    "answer": answer_text,
-                                    "claims": []
-                                })
+                body = self._post(payload)
+                elapsed = time.perf_counter() - t0
+                usage = body.get("usage") or {}
+                msg = ((body.get("choices") or [{}])[0].get("message") or {})
+                content = msg.get("content") or msg.get("reasoning_content") or ""
+                if m:
+                    m.record_llm_call(purpose, self.model_name, "ok", elapsed,
+                                      int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+                return content
             except urllib.error.HTTPError as he:
-                last_exception = he
-                error_body = he.read().decode("utf-8", errors="ignore")
-                logger.warning("NVIDIA NIM HTTP %d on attempt %d/%d: %s", he.code, attempt, self.max_retries, error_body)
-                if he.code in (429, 500, 502, 503, 504):
-                    time.sleep(1.0 * attempt)
-                    continue
-                else:
+                elapsed = time.perf_counter() - t0
+                detail = he.read().decode("utf-8", errors="ignore")[:300]
+                last_error = f"HTTP {he.code}: {detail}"
+                if m:
+                    m.record_llm_call(purpose, self.model_name, f"http_{he.code}", elapsed, error=last_error)
+                logger.warning("NVIDIA NIM %s (attempt %d/%d, model %s)", last_error, attempt, self.max_retries, self.model_name)
+                if he.code not in (408, 429, 500, 502, 503, 504):
                     break
-            except Exception as ex:
-                last_exception = ex
-                logger.warning("NVIDIA NIM connection error on attempt %d/%d: %s", attempt, self.max_retries, ex)
-                time.sleep(0.5 * attempt)
-                continue
+            except Exception as ex:  # timeouts, connection resets
+                elapsed = time.perf_counter() - t0
+                last_error = f"{type(ex).__name__}: {ex}"
+                if m:
+                    m.record_llm_call(purpose, self.model_name, "error", elapsed, error=last_error)
+                logger.warning("NVIDIA NIM call failed (attempt %d/%d): %s", attempt, self.max_retries, last_error)
+            time.sleep(min(4.0, 1.0 * attempt))
+        raise LLMUnavailableError(last_error)
 
-        logger.error("NVIDIA NIM generation failed after %d retries (%s). Activating deterministic fallback.", self.max_retries, last_exception)
-        return self.fallback.generate(system_prompt, user_prompt)
+    def check_model(self, ttl_seconds: float = 600.0) -> Dict[str, Any]:
+        """Verify the configured model is listed by the endpoint (cached)."""
+        now = time.time()
+        with self._model_check_lock:
+            cached = self._model_check.get(self.model_name)
+            if cached and now - cached["checked_at"] < ttl_seconds:
+                return cached
+        result: Dict[str, Any] = {"model": self.model_name, "checked_at": now}
+        if not self.api_key:
+            result.update(available=False, reason="NVIDIA_API_KEY not configured")
+        else:
+            try:
+                req = urllib.request.Request(f"{BASE_URL}/models", headers={"Authorization": f"Bearer {self.api_key}"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    ids = {d.get("id") for d in json.loads(resp.read().decode("utf-8")).get("data", [])}
+                result.update(available=self.model_name in ids,
+                              reason=None if self.model_name in ids else "model not offered by endpoint (retired or misspelled)")
+            except Exception as ex:
+                result.update(available=None, reason=f"could not check: {type(ex).__name__}")
+        with self._model_check_lock:
+            self._model_check[self.model_name] = result
+        return result

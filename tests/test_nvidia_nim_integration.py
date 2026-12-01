@@ -11,14 +11,13 @@ from src.retrieval.nvidia_embed import NvidiaDenseRetriever
 from src.models.chunk import RetrievalChunk
 
 
-def test_nvidia_provider_fallback_when_unconfigured():
-    """Verify that NvidiaNIMProvider falls back gracefully when API key is missing."""
+def test_nvidia_provider_raises_when_unconfigured():
+    """A live provider must not silently answer offline; the caller labels the fallback."""
+    from src.rag.generator import LLMUnavailableError
     with patch.dict(os.environ, {"NVIDIA_API_KEY": ""}):
         provider = NvidiaNIMProvider(api_key="")
-        result = provider.generate("system prompt", "QUESTION: What is the agreement?")
-        data = json.loads(result)
-        assert "answer" in data
-        assert "claims" in data
+        with pytest.raises(LLMUnavailableError):
+            provider.generate("system prompt", "QUESTION: What is the agreement?")
 
 
 def test_nvidia_provider_retry_and_mock_response():
@@ -52,7 +51,7 @@ def test_nvidia_provider_retry_and_mock_response():
 
 def test_get_default_llm_provider_factory():
     """Verify factory returns NvidiaNIMProvider when NVIDIA_API_KEY is present."""
-    with patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-test-key"}):
+    with patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-test-key", "LLM_PROVIDER": ""}):
         provider = get_default_llm_provider()
         assert isinstance(provider, NvidiaNIMProvider)
 

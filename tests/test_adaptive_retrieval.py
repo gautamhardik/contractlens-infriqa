@@ -217,6 +217,7 @@ def test_9_reranking_preserves_provenance_and_chunk_identity():
     bm25 = BM25Retriever(chunks)
     dense = LSADenseRetriever(n_components=2)
     dense.index(chunks)
+    pytest.importorskip("flashrank", reason="optional reranker dependency (requirements-dev.txt)")
     reranker = FlashRankReranker()
 
     adaptive = AdaptiveRetriever(

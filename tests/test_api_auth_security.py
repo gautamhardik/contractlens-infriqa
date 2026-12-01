@@ -13,11 +13,13 @@ client = TestClient(app)
 
 def test_security_headers_present():
     """Verify security headers are injected into HTTP responses."""
-    resp = client.get("/api/health")
+    resp = client.get("/healthz")  # liveness; /api/health is readiness and may be 503 before load
     assert resp.status_code == 200
     assert resp.headers.get("X-Content-Type-Options") == "nosniff"
     assert resp.headers.get("X-Frame-Options") == "DENY"
-    assert resp.headers.get("X-XSS-Protection") == "1; mode=block"
+    # X-XSS-Protection is deprecated (and can introduce issues in old browsers); not sent.
+    assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+    assert resp.headers.get("X-Request-ID")
 
 
 def test_rate_limiter_logic():

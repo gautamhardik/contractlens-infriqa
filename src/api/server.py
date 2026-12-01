@@ -38,7 +38,8 @@ from src.risk.detector import RiskDetector, RiskSeverity, ContractRiskReport
 from src.agent.agent import ContractAgent
 from src.agent.models import AgentResponse
 from src.models.canonical import CanonicalDocument
-from src.api.auth import verify_api_key, rate_limiter, SecurityHeadersMiddleware
+from src.api.auth import require_role, check_production_auth, auth_is_configured, SecurityHeadersMiddleware, Principal
+from src.api.observability import metrics, RequestContextMiddleware, configure_logging
 
 import functools
 from contextlib import asynccontextmanager
@@ -48,6 +49,9 @@ import orjson
 import asyncio
 
 from src.catalog.catalog import ContractCatalog
+from src.api import corpus_store
+import time
+import hashlib
 
 logger = logging.getLogger("contractlens.api")
 
@@ -66,6 +70,11 @@ class CorpusState:
     precomputed_risks_bytes: Optional[bytes] = None
     precomputed_summaries_bytes: Optional[bytes] = None
     query_cache: Dict[str, Dict[str, Any]] = {}
+    sources: Dict[str, Path] = {}
+    startup_seconds: Optional[float] = None
+    corpus_version: int = 0
+    dense_backend: str = "none"
+    llm_provider: Any = None
 
     # Multi-worker concurrency safety lock
     lock: asyncio.Lock = asyncio.Lock()
@@ -83,8 +92,10 @@ state = CorpusState()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """On startup: reload any previously uploaded contracts so corpus persists across restarts."""
-    load_corpus_state()
+    """Validate configuration, then load the corpus (warm parse cache: seconds)."""
+    configure_logging()
+    check_production_auth()
+    await asyncio.to_thread(load_corpus_state)
     yield
 
 
@@ -102,13 +113,18 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(SecurityHeadersMiddleware)
 
 # Enable CORS for the local Vite React development server
+_cors_origins = [o.strip() for o in os.environ.get(
+    "CONTRACTLENS_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+).split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
+app.add_middleware(RequestContextMiddleware)
 
 
 def rebuild_corpus_indices() -> None:
@@ -119,8 +135,20 @@ def rebuild_corpus_indices() -> None:
         all_chunks.extend(chunker.chunk(d))
 
     bm25 = BM25Retriever(all_chunks)
-    dense = LSADenseRetriever(n_components=min(30, max(2, len(all_chunks))), random_state=42)
-    dense.index(all_chunks)
+    dense = None
+    if os.environ.get("NVIDIA_API_KEY") and os.environ.get("CONTRACTLENS_DENSE", "nvidia").lower() == "nvidia":
+        try:
+            from src.retrieval.neural_dense import NvidiaEmbeddingRetriever
+            dense = NvidiaEmbeddingRetriever()
+            dense.index(all_chunks)
+            state.dense_backend = f"nvidia:{dense.model}"
+        except Exception as exc:
+            logger.warning("Neural embeddings unavailable (%s); using LSA dense retrieval.", exc)
+            dense = None
+    if dense is None:
+        dense = LSADenseRetriever(n_components=min(30, max(2, len(all_chunks))), random_state=42)
+        dense.index(all_chunks)
+        state.dense_backend = 'lsa'
     hybrid = HybridRRFRetriever(lexical_retriever=bm25, dense_retriever=dense, rrf_k=60)
     resolver = EvidenceResolver(list(state.documents.values()))
 
@@ -140,9 +168,14 @@ def rebuild_corpus_indices() -> None:
     )
     query_engine = ContractGraphQueryEngine(graph)
     llm_provider = get_default_llm_provider()
+    state.llm_provider = llm_provider
 
-    from src.agent.llm_planner import LLMToolPlanner
-    planner = LLMToolPlanner(llm_provider=llm_provider)
+    from src.agent.llm_planner import LLMToolPlanner, HybridPlanner
+    from src.agent.planner import DeterministicPlanner
+    if getattr(llm_provider, "is_live", True) and os.environ.get("CONTRACTLENS_LLM_PLANNER", "hybrid").lower() != "off":
+        planner = HybridPlanner(LLMToolPlanner(llm_provider=llm_provider))
+    else:
+        planner = DeterministicPlanner()
 
     # Initialize ContractAgent with LLM tool planner & trace callbacks
     state.agent = ContractAgent(
@@ -204,77 +237,52 @@ def rebuild_corpus_indices() -> None:
         })
     state.precomputed_summaries_bytes = orjson.dumps(summaries)
     state.query_cache.clear()
+    state.corpus_version += 1
 
 
-def load_corpus_state(data_raw_dir: str = "Data/raw", max_docs: Optional[int] = None) -> None:
-    """Reconstruct canonical documents and build retrieval / intelligence caches.
+def load_corpus_state(data_raw_dir: Optional[str] = None, max_docs: Optional[int] = None) -> None:
+    """Load the built-in corpus plus uploaded contracts and build all indices.
 
-    Scans in priority order:
-    1. Data/uploads/ — user-uploaded contracts (persistent across restarts)
-    2. Data/raw/     — pre-seeded corpus PDFs (only if uploads dir is empty)
+    Parsed PDFs are served from the on-disk parse cache when unchanged, so a warm
+    start takes seconds instead of minutes (see src/api/corpus_store.py).
     """
     if state.is_loaded:
         return
 
-    uploads_dir = Path("Data/uploads")
-    raw_dir = Path(data_raw_dir)
+    if data_raw_dir is not None:
+        os.environ["CONTRACTLENS_RAW_DIR"] = data_raw_dir
 
-    # Prefer user-uploaded PDFs; fall back to raw corpus only when uploads is empty
-    uploaded_pdfs = sorted(uploads_dir.glob("*.pdf")) if uploads_dir.exists() else []
-    raw_pdfs = sorted(raw_dir.glob("*.pdf")) if raw_dir.exists() else []
-
-    pdf_paths = list(uploaded_pdfs) if uploaded_pdfs else list(raw_pdfs)
-    if max_docs is not None:
-        pdf_paths = pdf_paths[:max_docs]
-
-    if not pdf_paths:
-        logger.info("No PDF files found in Data/uploads or Data/raw — starting with empty corpus.")
-        rebuild_corpus_indices()
-        state.is_loaded = True
-        return
-
-    logger.info(
-        "Loading corpus from %s: %d PDF(s) found in '%s'.",
-        "Data/uploads" if uploaded_pdfs else data_raw_dir,
-        len(pdf_paths),
-        "Data/uploads" if uploaded_pdfs else data_raw_dir,
-    )
+    t0 = time.perf_counter()
+    pdf_paths = corpus_store.list_source_pdfs(max_docs=max_docs)
 
     state.documents.clear()
     state.intelligence.clear()
     state.obligations.clear()
     state.lifecycle_events.clear()
+    state.sources.clear()
 
-    reconstructor = StructuralReconstructor()
-    extractor = ContractIntelligenceExtractor()
-    obligation_extractor = ObligationExtractor()
-
+    ingestor = corpus_store.CorpusIngestor()
+    cached = 0
     for idx, p in enumerate(pdf_paths, start=1):
         doc_id = f"doc_{idx:02d}"
         try:
-            doc = reconstructor.reconstruct_document(str(p), document_id=doc_id)
-            state.documents[doc_id] = doc
-
-            intel = extractor.extract(doc)
-            state.intelligence[doc_id] = intel
-
-            obs = obligation_extractor.extract_obligations(doc, intel)
-            state.obligations.extend(obs)
-
-            evts = LifecycleEventEngine.generate_lifecycle_events(doc, intel, obs)
-            state.lifecycle_events.extend(evts)
-
-            logger.info("  [%d/%d] Loaded '%s' as %s", idx, len(pdf_paths), p.name, doc_id)
+            ing = ingestor.ingest(p, doc_id)
         except Exception as exc:
-            logger.warning("  [%d/%d] Skipping '%s' — failed to load: %s", idx, len(pdf_paths), p.name, exc)
+            logger.warning("  [%d/%d] Skipping '%s' - failed to load: %s", idx, len(pdf_paths), p.name, exc)
+            continue
+        cached += int(ing.from_cache)
+        state.documents[doc_id] = ing.document
+        state.intelligence[doc_id] = ing.intelligence
+        state.obligations.extend(ing.obligations)
+        state.lifecycle_events.extend(ing.events)
+        state.sources[doc_id] = p
 
     rebuild_corpus_indices()
     state.is_loaded = True
+    state.startup_seconds = round(time.perf_counter() - t0, 2)
     logger.info(
-        "Corpus State ready: %d documents, %d obligations, %d events.",
-        len(state.documents),
-        len(state.obligations),
-        len(state.lifecycle_events),
+        "Corpus ready: %d documents (%d from parse cache), %d obligations, %d events in %.1fs.",
+        len(state.documents), cached, len(state.obligations), len(state.lifecycle_events), state.startup_seconds,
     )
 
 
@@ -311,18 +319,73 @@ class ContractSummary(BaseModel):
 
 # --- Endpoints ---
 
+def _llm_status() -> Dict[str, Any]:
+    prov = state.llm_provider
+    if prov is None:
+        return {"mode": "not_initialized"}
+    if not getattr(prov, "is_live", True):
+        return {"mode": "offline", "provider": getattr(prov, "name", "offline"),
+                "note": "No LLM configured: answers are extractive quotes."}
+    info: Dict[str, Any] = {"mode": "live", "provider": getattr(prov, "name", type(prov).__name__)}
+    if hasattr(prov, "check_model"):
+        info["model_check"] = prov.check_model()
+    return info
+
+
+@app.get("/healthz", include_in_schema=False)
+def liveness() -> Dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/api/health")
-def get_health() -> Dict[str, Any]:
-    return {
-        "status": "healthy",
+def get_health() -> Response:
+    """Readiness: 200 only when the corpus is loaded and the configured LLM is usable."""
+    llm = _llm_status()
+    model_ok = (llm.get("model_check") or {}).get("available")
+    problems = []
+    if not state.is_loaded:
+        problems.append("corpus not loaded")
+    if llm.get("mode") == "live" and model_ok is False:
+        problems.append(f"LLM model unavailable: {(llm.get('model_check') or {}).get('reason')}")
+    summary = metrics.summary()
+    body = {
+        "status": "healthy" if not problems else "degraded",
+        "problems": problems,
         "loaded_documents": len(state.documents),
         "total_obligations": len(state.obligations),
         "total_events": len(state.lifecycle_events),
+        "corpus_load_seconds": state.startup_seconds,
+        "auth": "api_keys" if auth_is_configured() else "open (development)",
+        "dense_retrieval": state.dense_backend,
+        "llm": llm,
+        "fallback_answer_rate": summary.get("fallback_answer_rate"),
         "caches_active": state.precomputed_portfolio_bytes is not None,
     }
+    return ORJSONResponse(body, status_code=200 if not problems else 503)
 
 
-@app.get("/api/portfolio")
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics() -> Response:
+    gauges = {
+        "contractlens_documents_loaded": len(state.documents),
+        "contractlens_obligations_loaded": len(state.obligations),
+        "contractlens_corpus_load_seconds": state.startup_seconds or 0,
+        "contractlens_query_cache_entries": len(state.query_cache),
+    }
+    return Response(metrics.prometheus(gauges), media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/ops/summary", dependencies=[Depends(require_role("viewer"))])
+def ops_summary() -> Dict[str, Any]:
+    """Live operational summary computed from real traffic in this process."""
+    out = metrics.summary()
+    out["llm"] = _llm_status()
+    out["documents_loaded"] = len(state.documents)
+    out["corpus_load_seconds"] = state.startup_seconds
+    return out
+
+
+@app.get("/api/portfolio", dependencies=[Depends(require_role("viewer"))])
 def get_portfolio_overview() -> Response:
     """Return precomputed portfolio-wide KPIs in <0.5ms directly from memory."""
     if state.precomputed_portfolio_bytes:
@@ -338,7 +401,7 @@ def get_portfolio_overview() -> Response:
     return ORJSONResponse(content=overview.model_dump())
 
 
-@app.get("/api/contracts")
+@app.get("/api/contracts", dependencies=[Depends(require_role("viewer"))])
 def list_contracts() -> Response:
     """Return precomputed summary cards for all contracts in <0.5ms."""
     if state.precomputed_summaries_bytes:
@@ -368,7 +431,7 @@ def list_contracts() -> Response:
     return ORJSONResponse(content=summaries)
 
 
-@app.get("/api/contracts/{document_id}")
+@app.get("/api/contracts/{document_id}", dependencies=[Depends(require_role("viewer"))])
 def get_contract_detail(document_id: str) -> Dict[str, Any]:
     """Return full canonical structure (pages, blocks, bounding boxes) and intelligence."""
     doc = state.documents.get(document_id)
@@ -387,160 +450,126 @@ def get_contract_detail(document_id: str) -> Dict[str, Any]:
     }
 
 
-@app.post("/api/contracts/upload")
+@app.post("/api/contracts/upload", dependencies=[Depends(require_role("admin"))])
 async def upload_contract(
     file: Optional[UploadFile] = File(None),
     files: Optional[List[UploadFile]] = File(None),
 ) -> Dict[str, Any]:
-    """Dynamically ingest uploaded contract PDF(s) with stage tracking, validation, OCR detection, and atomic rollback."""
-    # Gather incoming files (supporting both single 'file' and multi 'files' inputs)
+    """Validate, store and ingest uploaded contract PDF(s); rolls back on any failure."""
     upload_list: List[UploadFile] = []
     if files:
         upload_list.extend(files)
     if file:
         upload_list.append(file)
-
     if not upload_list:
         raise HTTPException(status_code=400, detail="No PDF file was provided in the upload request.")
 
     MAX_FILE_SIZE = 25 * 1024 * 1024
-    uploads_dir = Path("Data/uploads")
-    uploads_dir.mkdir(parents=True, exist_ok=True)
+    up_dir = corpus_store.uploads_dir()
+    up_dir.mkdir(parents=True, exist_ok=True)
+    loaded_hashes = {corpus_store.sha256_file(pth) for pth in state.sources.values() if pth.exists()}
 
-    # Validate and save all incoming files first
     validated_files = []
     for f in upload_list:
-        if not f.filename.lower().endswith(".pdf"):
+        if not f.filename or not f.filename.lower().endswith(".pdf"):
             raise HTTPException(status_code=400, detail=f"File '{f.filename}' is not supported. Only PDF files (.pdf) are allowed.")
-
         safe_filename = Path(f.filename).name
         if not safe_filename or ".." in safe_filename or "/" in safe_filename or "\\" in safe_filename:
             raise HTTPException(status_code=400, detail=f"Invalid filename or path traversal detected in '{f.filename}'.")
-
         contents = await f.read()
         if len(contents) > MAX_FILE_SIZE:
             raise HTTPException(status_code=413, detail=f"File '{safe_filename}' exceeds 25MB limit ({len(contents)/(1024*1024):.1f}MB).")
-
         if len(contents) < 5 or not contents.startswith(b"%PDF-"):
             raise HTTPException(status_code=400, detail=f"Corrupted or invalid PDF in '{safe_filename}': missing '%PDF-' magic bytes.")
+        digest = hashlib.sha256(contents).hexdigest()
+        if digest in loaded_hashes:
+            raise HTTPException(status_code=409, detail=f"'{safe_filename}' is already in the corpus (identical content).")
+        loaded_hashes.add(digest)
+        target = up_dir / safe_filename
+        if target.exists():  # never overwrite a different contract with the same name
+            target = up_dir / f"{target.stem}_{digest[:8]}{target.suffix}"
+        target.write_bytes(contents)
+        validated_files.append((target.name, target))
 
-        saved_path = uploads_dir / safe_filename
-        with open(saved_path, "wb") as out_f:
-            out_f.write(contents)
-
-        validated_files.append((safe_filename, saved_path))
-
-    # Ingest into corpus under state.lock
     async with state.lock:
-        reconstructor = StructuralReconstructor()
-        extractor = ContractIntelligenceExtractor()
-        obligation_extractor = ObligationExtractor()
-
+        ingestor = corpus_store.CorpusIngestor()
         ingestion_stage = "EXTRACTING"
-        results = []
-        added_docs = []
-        added_intels = []
-        added_obs = []
-        added_evts = []
-        saved_paths_to_clean = [p for _, p in validated_files]
-
+        results: List[Dict[str, Any]] = []
+        added_docs: List[str] = []
         try:
             for safe_filename, saved_path in validated_files:
-                existing_nums = []
-                for did in state.documents.keys():
-                    if did.startswith("doc_"):
-                        try:
-                            existing_nums.append(int(did.split("_")[1]))
-                        except ValueError:
-                            pass
-                next_num = max(existing_nums, default=0) + 1
-                doc_id = f"doc_{next_num:02d}"
+                existing_nums = [int(d.split("_")[1]) for d in state.documents if d.startswith("doc_") and d.split("_")[1].isdigit()]
+                doc_id = f"doc_{max(existing_nums, default=0) + 1:02d}"
 
                 ingestion_stage = f"EXTRACTING ({safe_filename})"
-                doc = reconstructor.reconstruct_document(str(saved_path), document_id=doc_id)
-
-                total_chars = sum(len(b.normalized_text) for p in doc.pages for b in p.blocks)
-                avg_chars_per_page = total_chars / max(1, doc.page_count)
-                if avg_chars_per_page < 30.0:
+                ing = await asyncio.to_thread(ingestor.ingest, saved_path, doc_id)
+                doc = ing.document
+                total_chars = sum(len(blk.normalized_text) for pg in doc.pages for blk in pg.blocks)
+                if total_chars / max(1, doc.page_count) < 30.0:
                     raise ValueError(f"Document '{safe_filename}' appears to be scanned/image-only and requires OCR. Text extraction yielded insufficient characters.")
 
+                ingestion_stage = f"UNDERSTANDING ({safe_filename})"
                 state.documents[doc_id] = doc
+                state.intelligence[doc_id] = ing.intelligence
+                state.obligations.extend(ing.obligations)
+                state.lifecycle_events.extend(ing.events)
+                state.sources[doc_id] = saved_path
                 added_docs.append(doc_id)
 
-                ingestion_stage = f"UNDERSTANDING ({safe_filename})"
-                intel = extractor.extract(doc)
-                state.intelligence[doc_id] = intel
-                added_intels.append(doc_id)
-
-                obs = obligation_extractor.extract_obligations(doc, intel)
-                state.obligations.extend(obs)
-                added_obs.extend(obs)
-
-                evts = LifecycleEventEngine.generate_lifecycle_events(doc, intel, obs)
-                state.lifecycle_events.extend(evts)
-                added_evts.extend(evts)
-
-                parties = [p.name for p in intel.parties] if intel and intel.parties else []
-                ctype = intel.contract_type.raw_value if intel and intel.contract_type.is_found else "Agreement"
-
+                intel = ing.intelligence
                 results.append({
                     "status": "success",
                     "document_id": doc_id,
                     "filename": safe_filename,
                     "page_count": doc.page_count,
-                    "contract_type": ctype,
-                    "parties": parties,
-                    "obligations_extracted": len(obs),
-                    "events_extracted": len(evts),
+                    "contract_type": intel.contract_type.raw_value if intel.contract_type.is_found else "Agreement",
+                    "parties": [pt.name for pt in intel.parties] if intel.parties else [],
+                    "obligations_extracted": len(ing.obligations),
+                    "events_extracted": len(ing.events),
                 })
 
             ingestion_stage = "INDEXING"
-            rebuild_corpus_indices()
-
-            if len(results) == 1:
-                single_res = results[0]
-                single_res["ingestion_stage"] = "READY"
-                single_res["message"] = f"Successfully ingested {single_res['filename']} as {single_res['document_id']} and updated live indices."
-                return single_res
-
-            return {
-                "status": "success",
-                "ingestion_stage": "READY",
-                "total_ingested": len(results),
-                "documents": results,
-                "message": f"Successfully ingested {len(results)} contracts into the corpus and rebuilt live indices.",
-            }
-
+            await asyncio.to_thread(rebuild_corpus_indices)
+            metrics.record_event("ingestion_success", len(results))
         except Exception as e:
             logger.exception("Failed during ingestion stage %s", ingestion_stage)
+            metrics.record_event("ingestion_failure")
             for did in added_docs:
                 state.documents.pop(did, None)
-            for did in added_intels:
                 state.intelligence.pop(did, None)
-            for ob in added_obs:
-                if ob in state.obligations:
-                    state.obligations.remove(ob)
-            for ev in added_evts:
-                if ev in state.lifecycle_events:
-                    state.lifecycle_events.remove(ev)
-            for p in saved_paths_to_clean:
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except Exception:
-                        pass
-
+                state.sources.pop(did, None)
+            state.obligations = [ob for ob in state.obligations if ob.evidence.document_id not in added_docs]
+            state.lifecycle_events = [ev for ev in state.lifecycle_events if ev.evidence.document_id not in added_docs]
+            for _, pth in validated_files:
+                pth.unlink(missing_ok=True)
+            if added_docs:
+                rebuild_corpus_indices()
+            is_ocr = "requires OCR" in str(e)
             raise HTTPException(
-                status_code=422 if "requires OCR" in str(e) else 500,
-                detail=f"Ingestion failed at stage [{ingestion_stage}]: {str(e)}"
+                status_code=422 if is_ocr else 500,
+                detail=f"Ingestion failed at stage [{ingestion_stage}]" + (f": {e}" if is_ocr else "."),
             )
 
+    if len(results) == 1:
+        single = results[0]
+        single["ingestion_stage"] = "READY"
+        single["message"] = f"Successfully ingested {single['filename']} as {single['document_id']} and updated live indices."
+        return single
+    return {
+        "status": "success",
+        "ingestion_stage": "READY",
+        "total_ingested": len(results),
+        "documents": results,
+        "message": f"Successfully ingested {len(results)} contracts into the corpus and rebuilt live indices.",
+    }
 
-@app.post("/api/contracts/clear")
+
+@app.post("/api/contracts/clear", dependencies=[Depends(require_role("admin"))])
 async def clear_contracts() -> Dict[str, Any]:
-    """Wipe all loaded contracts and indices, resetting workspace to clean slate."""
+    """Unload all contracts from memory (files on disk are kept; a restart reloads them)."""
     async with state.lock:
         clear_corpus_state()
+        state.sources.clear()
         return {
             "status": "success",
             "message": "Corpus state and indices cleared cleanly. 0 documents loaded.",
@@ -548,38 +577,31 @@ async def clear_contracts() -> Dict[str, Any]:
         }
 
 
-@app.delete("/api/contracts/{document_id}")
+@app.delete("/api/contracts/{document_id}", dependencies=[Depends(require_role("admin"))])
 async def delete_contract(document_id: str) -> Dict[str, Any]:
-    """Remove a specific contract from in-memory state and recompute indices dynamically."""
+    """Remove one contract; deletes its file only if it was an upload."""
     async with state.lock:
         if document_id not in state.documents:
             raise HTTPException(status_code=404, detail=f"Document '{document_id}' not found in active corpus.")
-
         removed_doc = state.documents.pop(document_id)
         state.intelligence.pop(document_id, None)
         state.obligations = [ob for ob in state.obligations if ob.evidence.document_id != document_id]
         state.lifecycle_events = [ev for ev in state.lifecycle_events if ev.evidence.document_id != document_id]
-
-        # Clean file from Data/uploads/ if it exists there
-        uploads_dir = Path("Data/uploads")
-        if uploads_dir.exists():
-            for f in uploads_dir.glob(f"*{removed_doc.filename}*"):
-                try:
-                    f.unlink()
-                except Exception:
-                    pass
-
-        # Rebuild live indices
-        rebuild_corpus_indices()
-
+        src = state.sources.pop(document_id, None)
+        try:
+            if src is not None and src.resolve().parent == corpus_store.uploads_dir().resolve():
+                src.unlink(missing_ok=True)
+        except Exception:
+            logger.warning("Could not delete uploaded file for %s", document_id)
+        await asyncio.to_thread(rebuild_corpus_indices)
         return {
             "status": "success",
             "message": f"Successfully removed contract '{removed_doc.filename}' ({document_id}).",
-            "remaining_documents": len(state.documents)
+            "remaining_documents": len(state.documents),
         }
 
 
-@app.get("/api/risks")
+@app.get("/api/risks", dependencies=[Depends(require_role("viewer"))])
 def get_portfolio_risks() -> Response:
     """Return precomputed portfolio-wide risk flags and high-impact warnings in <0.5ms."""
     if state.precomputed_risks_bytes:
@@ -605,7 +627,7 @@ def get_portfolio_risks() -> Response:
     })
 
 
-@app.get("/api/risks/{document_id}")
+@app.get("/api/risks/{document_id}", dependencies=[Depends(require_role("viewer"))])
 def get_contract_risks(document_id: str) -> Dict[str, Any]:
     """Return specific risk signals and remediation recommendations for one contract."""
     doc = state.documents.get(document_id)
@@ -618,7 +640,7 @@ def get_contract_risks(document_id: str) -> Dict[str, Any]:
     return report.model_dump()
 
 
-@app.get("/api/amendments/{document_id}")
+@app.get("/api/amendments/{document_id}", dependencies=[Depends(require_role("viewer"))])
 def get_amendment_comparison(document_id: str) -> Dict[str, Any]:
     """Generate structured side-by-side clause diffs between amendment and parent agreement."""
     doc = state.documents.get(document_id)
@@ -668,119 +690,129 @@ def get_amendment_comparison(document_id: str) -> Dict[str, Any]:
     return report.model_dump()
 
 
-@app.post("/api/query")
-async def process_agent_query(
-    req: QueryRequest,
-    user: Optional[str] = Depends(verify_api_key),
-) -> Dict[str, Any]:
-    """Execute grounded conversational agent query with LRU caching, rate limiting, and async non-blocking execution."""
-    if not state.agent:
-        raise HTTPException(status_code=503, detail="Agent service is not initialized.")
+def _query_cache_key(req: "QueryRequest") -> str:
+    scope = ",".join(sorted(req.document_ids or ([req.document_id] if req.document_id else [])))
+    return f"v{state.corpus_version}::{scope}::{' '.join(req.query.strip().lower().split())}"
 
-    # Rate limiting check
-    client_id = user or "anonymous"
-    if not rate_limiter.is_allowed(client_id):
-        raise HTTPException(status_code=429, detail="Rate limit exceeded. Maximum 180 requests per minute.")
 
-    cache_key = f"{req.query.strip().lower()}::{req.document_id or ''}"
-    if cache_key in state.query_cache:
-        return state.query_cache[cache_key]
+def _record_query(req: "QueryRequest", response: AgentResponse, latency_ms: float, principal: Optional[Principal], cached: bool) -> None:
+    md = response.metadata or {}
+    metrics.record_query({
+        "at": round(time.time(), 1),
+        "client": principal.client_id if principal else None,
+        "route": response.trace.route.value if response.trace else None,
+        "grounding_status": response.grounding_status.value if response.grounding_status else None,
+        "answer_mode": md.get("answer_mode"),
+        "citations": len(response.citations or []),
+        "tool_calls": response.trace.total_tool_calls if response.trace else 0,
+        "latency_ms": round(latency_ms, 1),
+        "cached": cached,
+        "llm_error": md.get("llm_error"),
+    })
 
-    # Deeply immutable snapshot of runtime corpus state
+
+async def _run_query(req: "QueryRequest", step_callback=None) -> AgentResponse:
     async with state.lock:
         catalog = state.build_catalog_snapshot()
-
-    # Non-blocking async execution off the main FastAPI event loop
-    response: AgentResponse = await asyncio.to_thread(
+    return await asyncio.to_thread(
         state.agent.process_query,
         query=req.query,
         catalog=catalog,
         document_id=req.document_id,
         document_ids=req.document_ids,
+        step_callback=step_callback,
     )
+
+
+@app.post("/api/query")
+async def process_agent_query(
+    req: QueryRequest,
+    principal: Principal = Depends(require_role("viewer")),
+) -> Dict[str, Any]:
+    """Answer a question with the grounded agent (cached per corpus version and scope)."""
+    if not state.agent:
+        raise HTTPException(status_code=503, detail="Agent service is not initialized.")
+    if not req.query or not req.query.strip() or len(req.query) > 2000:
+        raise HTTPException(status_code=400, detail="Query must be 1-2000 characters.")
+
+    cache_key = _query_cache_key(req)
+    cached = state.query_cache.get(cache_key)
+    if cached is not None:
+        metrics.inc("contractlens_query_cache_hits_total")
+        return cached
+
+    t0 = time.perf_counter()
+    response = await _run_query(req)
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    response.metadata["latency_ms"] = round(latency_ms, 1)
+    _record_query(req, response, latency_ms, principal, cached=False)
     dumped = response.model_dump()
 
-    # Store in LRU query cache (max 256 items)
-    if len(state.query_cache) >= 256:
-        state.query_cache.pop(next(iter(state.query_cache)))
-    state.query_cache[cache_key] = dumped
-
+    # Do not cache degraded answers: the next request should retry the LLM.
+    if (response.metadata or {}).get("answer_mode") != "fallback":
+        if len(state.query_cache) >= 256:
+            state.query_cache.pop(next(iter(state.query_cache)))
+        state.query_cache[cache_key] = dumped
     return dumped
 
 
 @app.post("/api/query/stream")
-async def stream_agent_query(req: QueryRequest):
-    """Server-Sent Events (SSE) streaming endpoint providing real-time agent progression, tool traces, and tokens."""
+async def stream_agent_query(req: QueryRequest, principal: Principal = Depends(require_role("viewer"))):
+    """Server-Sent Events: tool steps as they happen, then the final verified answer."""
     from fastapi.responses import StreamingResponse
 
     if not state.agent:
         raise HTTPException(status_code=503, detail="Agent service is not initialized.")
+    if not req.query or not req.query.strip() or len(req.query) > 2000:
+        raise HTTPException(status_code=400, detail="Query must be 1-2000 characters.")
 
-    async with state.lock:
-        catalog = state.build_catalog_snapshot()
+    loop = asyncio.get_running_loop()
+    queue: "asyncio.Queue[Any]" = asyncio.Queue()
+
+    def capture_step(tool_name: str, action_label: str) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, ("trace", {"tool_name": tool_name, "label": action_label}))
+
+    async def runner() -> None:
+        t0 = time.perf_counter()
+        try:
+            resp = await _run_query(req, step_callback=capture_step)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            resp.metadata["latency_ms"] = round(latency_ms, 1)
+            _record_query(req, resp, latency_ms, principal, cached=False)
+            await queue.put(("complete", resp))
+        except Exception as exc:  # reported to the client as an error event
+            logger.exception("Streaming query failed")
+            await queue.put(("error", exc))
 
     async def event_generator():
+        task = asyncio.create_task(runner())
         try:
-            # Heartbeat token
-            yield f": ping\n\n"
-
-            # Step 1: Query Understanding & Routing
-            yield f"event: status\ndata: {json.dumps({'step': 'understanding', 'message': 'Understanding contractual query & resolving roles...'})}\n\n"
-            await asyncio.sleep(0.04)
-
-            # Queue for capturing tool-level activity
-            trace_events = []
-
-            def capture_step(tool_name: str, action_label: str):
-                trace_events.append({"tool_name": tool_name, "label": action_label})
-
-            # Execute agent query with live step callback
-            response: AgentResponse = await asyncio.to_thread(
-                state.agent.process_query,
-                query=req.query,
-                catalog=catalog,
-                document_id=req.document_id,
-                document_ids=req.document_ids,
-                step_callback=capture_step,
-            )
-
-            # Stream individual tool-level trace events
-            for tr in trace_events:
-                yield f"event: trace\ndata: {json.dumps({'tool_name': tr['tool_name'], 'label': tr['label']})}\n\n"
-                await asyncio.sleep(0.05)
-
-            # Step 2: Verification
-            yield f"event: status\ndata: {json.dumps({'step': 'verifying', 'message': 'Verifying evidence boundaries & coordinate bounding boxes...'})}\n\n"
-            await asyncio.sleep(0.04)
-
-            # Step 3: Stream Answer Tokens
-            words = response.answer.split(" ")
-            for i, word in enumerate(words):
-                chunk_data = {"token": word + (" " if i < len(words) - 1 else "")}
-                yield f"event: token\ndata: {json.dumps(chunk_data)}\n\n"
-                await asyncio.sleep(0.012)
-
-            # Step 4: Complete Payload (Includes EvidenceBundle, Claims, Tool Trace Steps, Provider Telemetry)
-            payload = response.model_dump()
-            payload["provider_telemetry"] = {
-                "provider": "nvidia/nemotron" if os.environ.get("NVIDIA_API_KEY") else "local_deterministic_grounded",
-                "mode": "LIVE_LLM" if os.environ.get("NVIDIA_API_KEY") else "DETERMINISTIC_FALLBACK",
-            }
-            yield f"event: complete\ndata: {json.dumps(payload)}\n\n"
+            yield ": ping\n\n"
+            yield f"event: status\ndata: {json.dumps({'step': 'planning', 'message': 'Planning tool calls'})}\n\n"
+            while True:
+                kind, payload = await queue.get()
+                if kind == "trace":
+                    yield f"event: trace\ndata: {json.dumps(payload)}\n\n"
+                elif kind == "complete":
+                    yield f"event: status\ndata: {json.dumps({'step': 'verified', 'message': 'Claims verified against cited clauses'})}\n\n"
+                    for word in payload.answer.split(" "):
+                        yield f"event: token\ndata: {json.dumps({'token': word + ' '})}\n\n"
+                    body = payload.model_dump()
+                    body["provider_telemetry"] = {
+                        "answer_mode": (payload.metadata or {}).get("answer_mode"),
+                        "provider": (payload.metadata or {}).get("provider"),
+                    }
+                    yield f"event: complete\ndata: {json.dumps(body, default=str)}\n\n"
+                    break
+                else:
+                    yield f"event: error\ndata: {json.dumps({'message': 'The query failed; see server logs with this request id.'})}\n\n"
+                    break
         except asyncio.CancelledError:
-            logger.info("Client disconnected from SSE stream.")
-            return
-        except Exception as e:
-            logger.exception("Error in SSE event stream: %s", e)
-            yield f"event: error\ndata: {json.dumps({'error': str(e), 'message': 'Stream encountered an error and was safely terminated.'})}\n\n"
+            task.cancel()
+            raise
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
-

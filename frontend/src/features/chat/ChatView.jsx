@@ -310,17 +310,34 @@ export default function ChatView({
                               </>
                             )}
                           </button>
-                          <span style={{
-                            fontSize: '0.68rem',
-                            fontFamily: 'var(--font-mono)',
-                            color: 'var(--signal-success)',
-                            background: 'var(--signal-success-dim)',
-                            border: '1px solid rgba(72, 187, 120, 0.3)',
-                            padding: '2px 8px',
-                            borderRadius: '9999px'
-                          }}>
-                            ◈ {msg.grounding_status || 'SUPPORTED'}
-                          </span>
+                          {msg.grounding_status && (() => {
+                            const s = String(msg.grounding_status).toLowerCase();
+                            const tone = s === 'supported' ? 'success'
+                              : (s === 'partially_supported' || s === 'general_knowledge' || s === 'insufficient_evidence') ? 'warning'
+                              : 'danger';
+                            const label = {
+                              supported: 'Verified against cited clauses',
+                              partially_supported: 'Partly verified',
+                              insufficient_evidence: 'Not found in contracts',
+                              general_knowledge: 'General definition',
+                              unsupported: 'Not verified',
+                              contradicted: 'Contradicted by contract',
+                              error: 'Error',
+                            }[s] || s;
+                            return (
+                              <span title={msg.answer_mode === 'fallback' ? 'The language model was unavailable; this answer quotes the contract text directly.' : undefined} style={{
+                                fontSize: '0.68rem',
+                                fontFamily: 'var(--font-mono)',
+                                color: `var(--signal-${tone}, var(--text-secondary))`,
+                                background: `var(--signal-${tone}-dim, transparent)`,
+                                border: '1px solid currentColor',
+                                padding: '2px 8px',
+                                borderRadius: '9999px'
+                              }}>
+                                ◈ {label}{msg.answer_mode === 'fallback' ? ' · LLM offline' : ''}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
 

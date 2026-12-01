@@ -232,6 +232,7 @@ def test_retrieval_evaluation_metrics():
 
 def test_flashrank_reranker_provenance_and_scoring():
     """Verify FlashRank reranks candidates while preserving 100% provenance."""
+    pytest.importorskip("flashrank", reason="optional reranker dependency (requirements-dev.txt)")
     from src.retrieval.reranker import FlashRankReranker
     
     chunks = create_sample_chunks()

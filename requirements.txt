@@ -21,8 +21,9 @@ rank-bm25==0.2.2
 # HTTP Client (NVIDIA NIM calls)
 httpx==0.28.1
 
+# Dates (temporal engine)
+python-dateutil>=2.9.0
+
 # Environment
 python-dotenv==1.1.0
 
-# Testing (dev only — Railway will skip these via --no-dev if using pip)
-pytest==8.4.2

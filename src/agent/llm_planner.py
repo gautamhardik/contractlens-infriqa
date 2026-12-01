@@ -133,7 +133,7 @@ class LLMToolPlanner(BaseAgentPlanner):
         user_prompt = f"USER QUERY: {query}\nROUTE HINT: {route.value}\nROUTE PARAMS: {json.dumps(safe_params, default=str)}"
 
         try:
-            raw_resp = self.llm_provider.generate(TOOL_PLANNING_SYSTEM_PROMPT, user_prompt)
+            raw_resp = self.llm_provider.generate(TOOL_PLANNING_SYSTEM_PROMPT, user_prompt, purpose="plan")
             cleaned = raw_resp.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.split("\n", 1)[1]
@@ -167,3 +167,22 @@ class LLMToolPlanner(BaseAgentPlanner):
 
         # Graceful fallback to deterministic planner
         return self.fallback.plan(query, route, route_params)
+
+
+class HybridPlanner(BaseAgentPlanner):
+    """Deterministic plan when the router is confident; LLM planning only for open questions.
+
+    The LLM planner added one full LLM round trip (5-15 s) to every question. Most
+    questions are routed confidently by the rule-based router (details, obligations,
+    timeline, amendments, graph); only unscoped free-form retrieval benefits from
+    LLM planning.
+    """
+
+    def __init__(self, llm_planner: BaseAgentPlanner, deterministic: Optional[BaseAgentPlanner] = None):
+        self.llm_planner = llm_planner
+        self.deterministic = deterministic or DeterministicPlanner()
+
+    def plan(self, query: str, route: AgentRouteCategory, route_params: Dict[str, Any]) -> List[ToolCall]:
+        if route == AgentRouteCategory.DIRECT_RETRIEVAL and not route_params.get("filter_doc_ids"):
+            return self.llm_planner.plan(query, route, route_params)
+        return self.deterministic.plan(query, route, route_params)

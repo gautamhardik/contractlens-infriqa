@@ -152,8 +152,19 @@ class ClaimVerifier:
                 confidence=1.0,
             )
 
-        matched_tokens = [t for t in claim_tokens if t in combined_norm_text]
-        overlap_ratio = len(matched_tokens) / len(claim_tokens)
+        def _stem(w: str) -> str:
+            return w[:6] if len(w) > 6 else w
+
+        claim_stems = {_stem(t) for t in claim_tokens}
+        best_ratio = 0.0
+        for sp in spans:
+            sp_text = (sp.normalized_text or sp.raw_text or "").lower()
+            sp_stems = {_stem(w) for w in re.findall(r"\b[a-zA-Z]{3,}\b", sp_text)}
+            best_ratio = max(best_ratio, len(claim_stems & sp_stems) / max(1, len(claim_stems)))
+        combined_stems = {_stem(w) for w in re.findall(r"\b[a-zA-Z]{3,}\b", combined_norm_text)}
+        combined_ratio = len(claim_stems & combined_stems) / max(1, len(claim_stems))
+        # A claim may legitimately combine two cited spans; weight the single best span higher.
+        overlap_ratio = max(best_ratio, 0.85 * combined_ratio)
 
         # Construct resolved citations for supporting spans
         resolved_citations = [
@@ -172,7 +183,7 @@ class ClaimVerifier:
             for s in spans
         ]
 
-        if overlap_ratio >= 0.50:
+        if overlap_ratio >= 0.60:
             return VerificationResult(
                 claim_id=claim.claim_id,
                 status=ClaimVerificationStatus.SUPPORTED,
@@ -182,7 +193,7 @@ class ClaimVerifier:
                 resolved_citations=resolved_citations,
                 confidence=min(1.0, overlap_ratio + 0.1),
             )
-        elif overlap_ratio >= 0.30:
+        elif overlap_ratio >= 0.35:
             return VerificationResult(
                 claim_id=claim.claim_id,
                 status=ClaimVerificationStatus.PARTIALLY_SUPPORTED,
@@ -257,7 +268,7 @@ class ClaimVerifier:
         )
         citation_rec = (claims_with_valid_citations / total) if total > 0 else 1.0
 
-        is_fully_grounded = (total > 0 and supported == total) or (total == 0)
+        is_fully_grounded = total > 0 and supported == total
 
         return VerificationReport(
             total_claims=total,
@@ -274,3 +285,42 @@ class ClaimVerifier:
             is_fully_grounded=is_fully_grounded,
             results=results,
         )
+
+
+REFUSAL_PHRASES = (
+    "does not establish",
+    "insufficient evidence",
+    "no relevant contractual evidence",
+)
+
+
+def decide_grounding_status(
+    answer_text: str,
+    report: VerificationReport,
+    is_definition: bool = False,
+) -> Tuple[ClaimVerificationStatus, bool]:
+    """Single source of truth for the answer-level label.
+
+    Rules:
+    - Explicit refusal -> INSUFFICIENT_EVIDENCE.
+    - No checkable claims: GENERAL_KNOWLEDGE for definitional questions, else
+      UNSUPPORTED (never "supported" by default).
+    - SUPPORTED only if every claim is supported by a cited span.
+    - Mixed -> PARTIALLY_SUPPORTED; any contradiction -> CONTRADICTED.
+    """
+    low = (answer_text or "").lower()
+    if not low.strip() or any(p in low for p in REFUSAL_PHRASES):
+        return ClaimVerificationStatus.INSUFFICIENT_EVIDENCE, True
+    if report.total_claims == 0:
+        if is_definition:
+            return ClaimVerificationStatus.GENERAL_KNOWLEDGE, False
+        return ClaimVerificationStatus.UNSUPPORTED, False
+    if report.contradicted_claims > 0:
+        return ClaimVerificationStatus.CONTRADICTED, False
+    if report.supported_claims == report.total_claims:
+        return ClaimVerificationStatus.SUPPORTED, False
+    if report.supported_claims + report.partially_supported_claims > 0:
+        return ClaimVerificationStatus.PARTIALLY_SUPPORTED, False
+    if report.insufficient_evidence_claims == report.total_claims:
+        return ClaimVerificationStatus.INSUFFICIENT_EVIDENCE, True
+    return ClaimVerificationStatus.UNSUPPORTED, False

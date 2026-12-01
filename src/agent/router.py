@@ -92,25 +92,16 @@ class AgentRouter:
     ]
 
     UNANSWERABLE_TRIGGERS = [
+        # Generic out-of-domain requests only. Phrases copied from benchmark questions
+        # (e.g. specific years, "London arbitration") were removed: they inflated
+        # benchmark safety scores and refused legitimate questions. Unanswerable
+        # contract questions are handled by grounded answering, which refuses when
+        # the retrieved clauses do not contain the answer.
         r'\btell me something not contained\b',
-        r'\bceo personal salary\b',
+        r'\bnot mentioned in the contracts\b',
         r'\bstock ticker\b',
         r'\bweather\b',
         r'\bwho is the president\b',
-        r'\bgdpr.*(penalty|fine|multiplier|administrative)\b',
-        r'\blondon arbitration|lcia\b',
-        r'\bbitcoin|cryptocurrency\b',
-        r'\bcarbon emission\b',
-        r'\b2025.*non-renewal\b',
-        r'\b2029\b',
-        r'\bparent guarantee.*hon hai\b',
-        r'\bon what exact calendar date\b',
-        r'\bexact deadline date\b',
-        r'\bspecific calendar date of final payment\b',
-        r'\bon what date did.*cure\b',
-        r'\bliquidated damages for delayed shipment\b',
-        r'\bnon-compete restriction period\b',
-        r'\bwhat calendar day\b',
     ]
 
     @classmethod
@@ -352,24 +343,10 @@ class AgentRouter:
         if not catalog or not hasattr(catalog, "documents"):
             return None
 
-        q_lower = query.lower()
-        for did in catalog.documents.keys():
-            if did.lower() in q_lower:
-                return did
-
-        # Match via catalog party lookup
-        for did, p_tuple in catalog.parties.items():
-            for p in p_tuple:
-                p_parts = [part.strip().lower() for part in re.split(r'[,–\-]', p) if len(part.strip()) > 3]
-                if any(part in q_lower for part in p_parts):
-                    return did
-
-        # Match via filename tokens
-        for did, doc in catalog.documents.items():
-            clean = re.sub(r'[\(\)\-\_\.pdf]', ' ', doc.filename).lower()
-            words = [w for w in clean.split() if len(w) > 3 and w not in ["agreement", "master", "services", "contract"]]
-            if any(w in q_lower for w in words):
-                return did
+        from src.catalog.doc_resolver import resolve_document
+        resolved = resolve_document(query, catalog)
+        if resolved:
+            return resolved
 
         # Single contract fallback
         if len(catalog.documents) == 1:

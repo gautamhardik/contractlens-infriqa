@@ -32,6 +32,57 @@ from src.agent.executor import AgentExecutor
 from src.agent.understanding import ContractQueryUnderstander
 
 
+SINGLE_CONTRACT_ROUTES = {
+    AgentRouteCategory.DIRECT_RETRIEVAL,
+    AgentRouteCategory.CONTRACT_DETAILS,
+    AgentRouteCategory.OBLIGATION_QUERY,
+    AgentRouteCategory.TIMELINE_QUERY,
+    AgentRouteCategory.AMENDMENT_QUERY,
+}
+
+_FACT_PATTERNS = (
+    r"governing law|laws? of (?:the )?state|which state|jurisdiction",
+    r"effective date|dated as of|commence|start date",
+    r"expir|initial term|terminat\w* date|end date|renew",
+    r"\bparties\b|\bparty\b|who (?:is|are) the|entities|counterpart",
+    r"payment terms?|\bnet\s*\d+|invoice|payable",
+    r"notice period|days'? notice|terminat\w* notice|cure period",
+)
+
+
+def scope_for_query(query, understanding, catalog, route):
+    """Document ids a single-contract question should be restricted to."""
+    from src.catalog.doc_resolver import resolve_document, resolve_documents
+    import re as _re
+    target = getattr(understanding, "target_document_id", None) or resolve_document(query, catalog)
+    if not target:
+        return None
+    scope = [target]
+    # Amendment questions about how the original changed need both documents.
+    if route == AgentRouteCategory.AMENDMENT_QUERY or _re.search(r"\bamend", query.lower()):
+        links = dict(getattr(catalog, "parent_child_candidates", {}) or {})  # amendment_id -> parent_id
+        parent = links.get(target)
+        if parent and parent not in scope:
+            scope.append(parent)
+        for a_id, p_id in links.items():
+            if p_id == target and a_id not in scope:
+                scope.append(a_id)
+    return scope
+
+
+def add_fact_lookup(query, plan_calls, route_params):
+    """Prepend a structured-fact lookup for metadata questions about one contract."""
+    import re as _re
+    from src.agent.models import ToolCall
+    scope = route_params.get("filter_doc_ids") or []
+    doc_id = route_params.get("document_id") or (scope[0] if len(scope) >= 1 else None)
+    if not doc_id or not any(_re.search(p, query.lower()) for p in _FACT_PATTERNS):
+        return plan_calls
+    if any(c.tool_name == "get_contract_details" for c in plan_calls):
+        return plan_calls
+    return [ToolCall(tool_name="get_contract_details", arguments={"document_id": doc_id}, call_id="call_fact_lookup")] + list(plan_calls)
+
+
 class ContractAgent:
     """The controlled ContractLens operational intelligence agent."""
 
@@ -123,9 +174,33 @@ class ContractAgent:
             route_params["filter_doc_ids"] = document_ids
         elif document_id:
             route_params["filter_doc_ids"] = [document_id]
+        elif catalog is not None and route in SINGLE_CONTRACT_ROUTES:
+            # Scope retrieval to the contract(s) the question names. Without this,
+            # clause search ran over the whole corpus and returned look-alike
+            # contracts (e.g. the Access Amendment for questions about the MSA).
+            scope = scope_for_query(query, understanding, catalog, route)
+            if scope:
+                route_params["filter_doc_ids"] = scope
+                if "document_id" in route_params and not route_params.get("document_id"):
+                    route_params["document_id"] = scope[0]
 
         # 3. Plan Tool Invocations
         plan_calls = self.planner.plan(query, route, route_params)
+        plan_calls = add_fact_lookup(query, plan_calls, route_params)
+        # Structured tools (obligations, timeline, amendments) only cover what the
+        # extractors recognised; always add a clause search scoped to the same
+        # contract(s) so the answer can cite the actual text.
+        if (route in SINGLE_CONTRACT_ROUTES and route_params.get("filter_doc_ids")
+                and not any(c.tool_name == "search_contract_evidence" for c in plan_calls)):
+            from src.agent.models import ToolCall as _TC
+            plan_calls = list(plan_calls) + [_TC(
+                tool_name="search_contract_evidence",
+                arguments={"query": query, "top_k": 6, "filter_doc_ids": route_params["filter_doc_ids"]},
+                call_id="call_scoped_search",
+            )]
+        for call in plan_calls:
+            if call.tool_name == "search_contract_evidence" and not call.arguments.get("filter_doc_ids") and route_params.get("filter_doc_ids"):
+                call.arguments["filter_doc_ids"] = route_params["filter_doc_ids"]
 
         # Update context catalog snapshot for this turn
         if catalog is not None:

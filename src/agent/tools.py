@@ -28,6 +28,9 @@ from src.rag.models import GroundedAnswer, ClaimVerificationStatus, Verification
 from src.agent.models import ToolCall, ToolResult, ToolStatus
 
 
+import logging
+logger = logging.getLogger("contractlens.tools")
+
 class AgentContext(BaseModel):
     """Execution context containing loaded repositories and engines."""
     documents: Dict[str, CanonicalDocument] = Field(default_factory=dict)
@@ -579,10 +582,11 @@ class GetContractAmendmentsTool(AgentTool):
         if args.parent_document_id:
             pid = args.parent_document_id.lower()
             matching_amend_ids = set()
-            if self.context and self.context.catalog and self.context.catalog.amendments:
-                for a_id, p_res in self.context.catalog.amendments.items():
-                    if p_res.parent_doc_id and p_res.parent_doc_id.lower() == pid:
-                        matching_amend_ids.add(a_id)
+            catalog = getattr(context, "catalog", None) if context is not None else None
+            links = dict(getattr(catalog, "parent_child_candidates", {}) or {}) if catalog is not None else {}
+            for a_id, p_id in links.items():
+                if p_id and p_id.lower() == pid:
+                    matching_amend_ids.add(a_id)
             if matching_amend_ids:
                 results = [r for r in results if r["amendment_doc_id"] in matching_amend_ids]
                 ev_refs = [e for e in ev_refs if e.document_id in matching_amend_ids]
@@ -905,15 +909,13 @@ class BuildGroundedAnswerTool(AgentTool):
             )
 
         # 1. Synthesize candidate answer & claims
-        raw_answer, claims, evidence_map, gen_latency = self.generator.generate_candidate_answer(
-            query=args.query,
-            bundle=bundle
-        )
+        cand = self.generator.generate(query=args.query, bundle=bundle)
+        raw_answer, claims, evidence_map = cand.answer_text, cand.claims, cand.evidence_map
 
         # 2. Independently verify claims against evidence spans
         report = ClaimVerifier.verify_all_claims(claims=claims, evidence_map=evidence_map)
 
-        # 3. Filter verified citations
+        # 3. Keep citations only from claims that the verifier accepted (fully or partially)
         active_citations: List[EvidenceCitation] = []
         seen = set()
         for res in report.results:
@@ -924,31 +926,11 @@ class BuildGroundedAnswerTool(AgentTool):
                         active_citations.append(cit)
                         seen.add(k)
 
-        # Check for insufficient evidence refusal
-        has_refusal_phrase = (
-            "does not establish" in raw_answer.lower()
-            or "insufficient evidence" in raw_answer.lower()
-            or "no relevant contractual evidence" in raw_answer.lower()
+        from src.rag.generator import definitional_term
+        from src.rag.verifier import decide_grounding_status
+        status, is_insufficient = decide_grounding_status(
+            raw_answer, report, is_definition=definitional_term(args.query) is not None
         )
-        # An answer is insufficient if it explicitly refused, had claims that failed verification,
-        # or had 0 claims AND either has a refusal phrase or an empty/short answer.
-        # Informative answers explaining general contractual terms/concepts (len(claims) == 0 with substantive answer) are valid.
-        is_insufficient = (
-            has_refusal_phrase
-            or report.insufficient_evidence_claims > 0
-            or (len(claims) == 0 and (len(raw_answer.strip()) < 30 or "not establish" in raw_answer.lower()))
-        )
-
-        if is_insufficient:
-            status = ClaimVerificationStatus.INSUFFICIENT_EVIDENCE
-        elif report.contradicted_claims > 0:
-            status = ClaimVerificationStatus.CONTRADICTED
-        elif report.unsupported_claims > 0:
-            status = ClaimVerificationStatus.UNSUPPORTED
-        elif report.partially_supported_claims > 0:
-            status = ClaimVerificationStatus.PARTIALLY_SUPPORTED
-        else:
-            status = ClaimVerificationStatus.SUPPORTED
 
         grounded_answer = GroundedAnswer(
             query=args.query,
@@ -957,7 +939,8 @@ class BuildGroundedAnswerTool(AgentTool):
             citations=active_citations,
             verification_report=report,
             is_insufficient_evidence=is_insufficient,
-            grounding_status=status
+            grounding_status=status,
+            answer_mode=cand.answer_mode,
         )
 
         ev_refs = [
@@ -985,6 +968,10 @@ class BuildGroundedAnswerTool(AgentTool):
                 "grounding_status": status.value,
                 "supported_claims": report.supported_claims,
                 "total_claims": report.total_claims,
+                "answer_mode": cand.answer_mode,
+                "provider": cand.provider,
+                "llm_error": cand.error,
+                "generation_latency_ms": round(cand.latency_ms, 1),
             }
         )
 
@@ -1048,4 +1035,14 @@ class ToolRegistry:
                 error_message=str(e)
             )
 
-        return tool.execute(validated_args, context)
+        try:
+            return tool.execute(validated_args, context)
+        except Exception as e:  # a failing tool must degrade the answer, never crash the request
+            logger.exception("Tool '%s' failed", call.tool_name)
+            return ToolResult(
+                call_id=call.call_id or "tool_failure",
+                tool_name=call.tool_name,
+                status=ToolStatus.FAILURE,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                error_message=f"{type(e).__name__} in tool '{call.tool_name}'",
+            )

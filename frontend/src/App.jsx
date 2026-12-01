@@ -4,7 +4,7 @@ import {
   MessageSquare, Plus, Search, Sun, Moon, RotateCcw, Trash2
 } from 'lucide-react';
 
-import { API_BASE } from './config/api';
+import { API_BASE, apiFetch } from './config/api';
 import ErrorBoundary from './components/common/ErrorBoundary';
 import AmbientField from './components/spatial/AmbientField';
 import ChatView from './features/chat/ChatView';
@@ -49,7 +49,7 @@ export default function App() {
         role: 'agent',
         content: 'ContractLens operational contract intelligence ready. Ask questions about obligations, governing laws, payment schedules, or version amendments across your portfolio.',
         citations: [],
-        grounding_status: 'SUPPORTED',
+        grounding_status: null,
         timestamp: 'Ready'
       }
     ];
@@ -109,9 +109,9 @@ export default function App() {
   const fetchInitialData = async () => {
     try {
       const [portRes, listRes, riskRes] = await Promise.all([
-        fetch(`${API_BASE}/api/portfolio`),
-        fetch(`${API_BASE}/api/contracts`),
-        fetch(`${API_BASE}/api/risks`),
+        apiFetch(`${API_BASE}/api/portfolio`),
+        apiFetch(`${API_BASE}/api/contracts`),
+        apiFetch(`${API_BASE}/api/risks`),
       ]);
 
       if (portRes.ok) setPortfolioData(await portRes.json());
@@ -130,7 +130,7 @@ export default function App() {
 
   const fetchContractDetail = async (docId) => {
     try {
-      const res = await fetch(`${API_BASE}/api/contracts/${docId}`);
+      const res = await apiFetch(`${API_BASE}/api/contracts/${docId}`);
       if (res.ok) {
         setContractDetail(await res.json());
       }
@@ -141,7 +141,7 @@ export default function App() {
 
   const loadAmendmentComparison = async (docId) => {
     try {
-      const res = await fetch(`${API_BASE}/api/amendments/${docId}`);
+      const res = await apiFetch(`${API_BASE}/api/amendments/${docId}`);
       if (res.ok) {
         setAmendmentData(await res.json());
         setActiveTab('amendments');
@@ -198,7 +198,7 @@ export default function App() {
         const targetAmendDocId = scopedDocId || selectedDocId || (contracts.length > 0 ? contracts[0].document_id : null);
         if (targetAmendDocId) {
           try {
-            const compRes = await fetch(`${API_BASE}/api/amendments/${targetAmendDocId}`);
+            const compRes = await apiFetch(`${API_BASE}/api/amendments/${targetAmendDocId}`);
             if (compRes.ok) comparisonObj = await compRes.json();
           } catch (e) {
             // fallback
@@ -206,7 +206,7 @@ export default function App() {
         }
       }
 
-      const res = await fetch(`${API_BASE}/api/query/stream`, {
+      const res = await apiFetch(`${API_BASE}/api/query/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -224,7 +224,7 @@ export default function App() {
         role: 'agent',
         content: '',
         citations: [],
-        grounding_status: 'SUPPORTED',
+        grounding_status: null,
         structured_diff: comparisonObj,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       }]);
@@ -283,6 +283,7 @@ export default function App() {
                   content: dataObj.answer || fullAnswer,
                   citations: dataObj.citations || [],
                   grounding_status: dataObj.grounding_status,
+                  answer_mode: (dataObj.metadata && dataObj.metadata.answer_mode) || null,
                   trace: dataObj.trace,
                 };
               }
@@ -323,7 +324,7 @@ export default function App() {
           ? 'Workspace ready. Upload a contract PDF below to begin dynamic ingestion and investigation.'
           : `New investigation session initialized. Ask a question across your ${contracts.length} loaded contract${contracts.length === 1 ? '' : 's'} or select specific agreement scope tokens.`,
         citations: [],
-        grounding_status: 'SUPPORTED',
+        grounding_status: null,
         timestamp: 'Session Reset'
       }
     ]);
@@ -334,7 +335,7 @@ export default function App() {
 
   const handleResetWorkspace = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/contracts/clear`, { method: 'POST' });
+      const res = await apiFetch(`${API_BASE}/api/contracts/clear`, { method: 'POST' });
       if (res.ok) {
         setContracts([]);
         setSelectedDocId(null);
@@ -351,7 +352,7 @@ export default function App() {
             role: 'agent',
             content: 'Workspace cleared. Upload your contract PDF below to dynamically ingest and query it with grounded provenance.',
             citations: [],
-            grounding_status: 'SUPPORTED',
+            grounding_status: null,
             timestamp: 'Workspace Reset'
           }
         ]);
@@ -367,7 +368,7 @@ export default function App() {
     if (!window.confirm(`Are you sure you want to remove this contract from the workspace?`)) return;
 
     try {
-      const res = await fetch(`${API_BASE}/api/contracts/${docId}`, { method: 'DELETE' });
+      const res = await apiFetch(`${API_BASE}/api/contracts/${docId}`, { method: 'DELETE' });
       if (res.ok) {
         setContracts(prev => prev.filter(c => c.document_id !== docId));
         setScopedContractIds(prev => prev.filter(id => id !== docId));

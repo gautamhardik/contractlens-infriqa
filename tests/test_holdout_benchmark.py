@@ -10,7 +10,12 @@ Validates:
 
 import pytest
 from src.api.server import app, state, load_corpus_state
-from experiments.evaluation.holdout_dataset import get_holdout_dataset
+import pytest
+holdout = pytest.importorskip(
+    "experiments.evaluation.holdout_dataset",
+    reason="Holdout dataset was never committed to the repository; see docs/eval for the live evaluation.",
+)
+get_holdout_dataset = holdout.get_holdout_dataset
 from fastapi.testclient import TestClient
 
 
