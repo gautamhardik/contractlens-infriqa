@@ -49,6 +49,13 @@ _FACT_PATTERNS = (
     r"notice period|days'? notice|terminat\w* notice|cure period",
 )
 
+# A question that puts a party in a role ("X's obligations as the supplier", "does X have
+# customer obligations") may have the role wrong. The contract's opening clause defines
+# who is who, so it is added to the evidence and the model checks the premise against it.
+_ROLE_WORDS = (r"supplier|vendor|seller|manufacturer|service provider|provider|contractor|licensor|lender|"
+               r"customer|buyer|purchaser|client|licensee|borrower|reseller|distributor|agent")
+ROLE_ASSERTION = rf"\bas (?:the |a |an )?(?:{_ROLE_WORDS})\b|\b(?:{_ROLE_WORDS})(?:'s)? (?:obligations|duties|responsibilities)\b|\bdesignated as\b"
+
 
 def scope_for_query(query, understanding, catalog, route):
     """Document ids a single-contract question should be restricted to."""
@@ -58,15 +65,19 @@ def scope_for_query(query, understanding, catalog, route):
     if not target:
         return None
     scope = [target]
-    # Amendment questions about how the original changed need both documents.
+    links = dict(getattr(catalog, "parent_child_candidates", {}) or {})  # amendment_id -> parent_id
+    # An amendment changes its parent agreement, so what the agreement says now can sit
+    # in either document. A question about an amended agreement therefore always searches
+    # its amendments too (it used to do so only when the word "amendment" appeared, and
+    # answered from the superseded original otherwise).
+    for a_id, p_id in links.items():
+        if p_id == target and a_id not in scope:
+            scope.append(a_id)
+    # Amendment questions about how the original changed need the parent as well.
     if route == AgentRouteCategory.AMENDMENT_QUERY or _re.search(r"\bamend", query.lower()):
-        links = dict(getattr(catalog, "parent_child_candidates", {}) or {})  # amendment_id -> parent_id
         parent = links.get(target)
         if parent and parent not in scope:
             scope.append(parent)
-        for a_id, p_id in links.items():
-            if p_id == target and a_id not in scope:
-                scope.append(a_id)
     return scope
 
 
@@ -75,8 +86,10 @@ def add_fact_lookup(query, plan_calls, route_params):
     import re as _re
     from src.agent.models import ToolCall
     scope = route_params.get("filter_doc_ids") or []
+    if route_params.get("scope_is_candidate_set"):
+        scope = []  # several possible contracts: there is no single one to look facts up in
     doc_id = route_params.get("document_id") or (scope[0] if len(scope) >= 1 else None)
-    if not doc_id or not any(_re.search(p, query.lower()) for p in _FACT_PATTERNS):
+    if not doc_id or not any(_re.search(p, query.lower()) for p in _FACT_PATTERNS + (ROLE_ASSERTION,)):
         return plan_calls
     if any(c.tool_name == "get_contract_details" for c in plan_calls):
         return plan_calls
@@ -183,6 +196,15 @@ class ContractAgent:
                 route_params["filter_doc_ids"] = scope
                 if "document_id" in route_params and not route_params.get("document_id"):
                     route_params["document_id"] = scope[0]
+            else:
+                # No single contract is clear. If the names in the question still point
+                # to a small set (an amendment and its parent, or contracts sharing a
+                # party), search only those instead of the whole corpus.
+                from src.catalog.doc_resolver import plausible_documents
+                candidates = plausible_documents(query, catalog)
+                if candidates:
+                    route_params["filter_doc_ids"] = candidates
+                    route_params["scope_is_candidate_set"] = True
 
         # 3. Plan Tool Invocations
         plan_calls = self.planner.plan(query, route, route_params)
@@ -198,9 +220,14 @@ class ContractAgent:
                 arguments={"query": query, "top_k": 6, "filter_doc_ids": route_params["filter_doc_ids"]},
                 call_id="call_scoped_search",
             )]
+        # Which contracts to search is decided by the resolver (or the user's explicit
+        # selection), never by the planner: an LLM-chosen filter is a guess, and a wrong
+        # one hides the clause that answers the question.
         for call in plan_calls:
-            if call.tool_name == "search_contract_evidence" and not call.arguments.get("filter_doc_ids") and route_params.get("filter_doc_ids"):
-                call.arguments["filter_doc_ids"] = route_params["filter_doc_ids"]
+            if call.tool_name == "search_contract_evidence":
+                resolved = route_params.get("filter_doc_ids") or (
+                    [route_params["document_id"]] if route_params.get("document_id") else None)
+                call.arguments["filter_doc_ids"] = resolved
 
         # Update context catalog snapshot for this turn
         if catalog is not None:

@@ -41,8 +41,13 @@ class NvidiaEmbeddingRetriever(BaseDenseRetriever):
                  cache_dir: Optional[Path] = None, batch_size: int = 32, timeout: float = 60.0):
         self.api_key = api_key or os.environ.get("NVIDIA_API_KEY", "")
         self.model = model or os.environ.get("NVIDIA_EMBED_MODEL", DEFAULT_EMBED_MODEL)
-        from src.api.corpus_store import cache_dir as _cache_dir
+        from src.api.corpus_store import cache_dir as _cache_dir, state_dir, uploads_dir
         self.cache_dir = Path(cache_dir or _cache_dir())
+        # With uploads present, vectors are also kept next to them: that directory is the
+        # one mounted as a volume, so a redeploy does not re-embed uploaded contracts.
+        self.durable_dir: Optional[Path] = None
+        if cache_dir is None and uploads_dir().exists() and any(uploads_dir().glob("*.pdf")):
+            self.durable_dir = state_dir()
         self.batch_size = batch_size
         self.timeout = timeout
         self.chunks: List[RetrievalChunk] = []
@@ -92,26 +97,43 @@ class NvidiaEmbeddingRetriever(BaseDenseRetriever):
     def _key(self, text: str) -> str:
         return hashlib.sha256(f"{self.model}\n{text}".encode("utf-8")).hexdigest()[:32]
 
+    def _cache_files(self) -> List[Path]:
+        """Primary cache first, then the durable copy kept with the uploads (if any)."""
+        files = [self._cache_file()]
+        if self.durable_dir is not None:
+            files.append(self.durable_dir / self._cache_file().name)
+        return files
+
     def _load_cache(self) -> Dict[str, np.ndarray]:
-        f = self._cache_file()
-        if not f.exists():
-            return {}
-        try:
-            with np.load(f, allow_pickle=False) as z:
-                return dict(zip(z["keys"].tolist(), z["vecs"]))
-        except Exception as e:
-            logger.warning("Ignoring unreadable embedding cache: %s", e)
-            return {}
+        cache: Dict[str, np.ndarray] = {}
+        for f in self._cache_files():
+            if not f.exists():
+                continue
+            try:
+                with np.load(f, allow_pickle=False) as z:
+                    cache.update(zip(z["keys"].tolist(), z["vecs"]))
+            except Exception as e:
+                logger.warning("Ignoring unreadable embedding cache %s: %s", f, e)
+        return cache
 
     def _save_cache(self, cache: Dict[str, np.ndarray]) -> None:
         if not cache:
             return
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         keys = np.array(list(cache.keys()))
         vecs = np.stack(list(cache.values())).astype(np.float32)
-        tmp = self._cache_file().with_suffix(".tmp.npz")
-        np.savez(tmp, keys=keys, vecs=vecs)
-        tmp.replace(self._cache_file())
+        for f in self._cache_files():
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_suffix(".tmp.npz")
+                np.savez(tmp, keys=keys, vecs=vecs)
+                tmp.replace(f)
+            except Exception as e:  # a read-only location must not fail indexing
+                logger.warning("Could not write embedding cache %s: %s", f, e)
+
+    def missing_count(self, chunks: List[RetrievalChunk]) -> int:
+        """How many of these chunks still need an API call (0 = index() will be instant)."""
+        cache = self._load_cache()
+        return sum(1 for c in chunks if self._key(c.text) not in cache)
 
     # --- BaseDenseRetriever -----------------------------------------------
     def index(self, chunks: List[RetrievalChunk]) -> None:
@@ -139,6 +161,8 @@ class NvidiaEmbeddingRetriever(BaseDenseRetriever):
                     # ordinary legal clauses). Embed the batch one by one instead.
                     for i in idxs:
                         cache[keys[i]] = self._embed_one_tolerant(self.chunks[i])
+                if (start // self.batch_size) % 10 == 9:
+                    self._save_cache(cache)  # keep progress if the process stops part-way
             self._save_cache(cache)
         self.matrix = np.stack([cache[k] for k in keys]).astype(np.float32)
         self.rejected_chunks = int(sum(1 for k in keys if not np.any(cache[k])))

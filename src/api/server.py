@@ -13,6 +13,7 @@ load_dotenv()
 import os
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query, Depends, UploadFile, File
@@ -127,8 +128,53 @@ app.add_middleware(
 app.add_middleware(RequestContextMiddleware)
 
 
+_rebuild_lock = threading.RLock()
+_warm_lock = threading.Lock()
+_warm_generation = 0
+# CONTRACTLENS_EMBED_INLINE=1 makes index builds wait for embeddings (offline tools, tests).
+_embed_inline = os.environ.get("CONTRACTLENS_EMBED_INLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _warm_embeddings_in_background(chunks: List[Any], missing: int) -> None:
+    """Embed `chunks` off the request path, then rebuild indices to use the vectors."""
+    global _warm_generation
+    with _warm_lock:
+        _warm_generation += 1
+        generation = _warm_generation
+
+    def work() -> None:
+        global _embed_inline
+        t0 = time.perf_counter()
+        try:
+            from src.retrieval.neural_dense import NvidiaEmbeddingRetriever
+            logger.info("Embedding %d chunks in the background; serving with LSA meanwhile.", missing)
+            NvidiaEmbeddingRetriever().index(chunks)  # fills the on-disk cache
+        except Exception as exc:
+            logger.warning("Background embedding failed (%s); staying on LSA dense retrieval.", exc)
+            metrics.record_event("embedding_warm_failure")
+            return
+        if generation != _warm_generation:
+            return  # the corpus changed meanwhile; a newer warm-up owns the switch
+        with _rebuild_lock:
+            _embed_inline = True  # vectors are cached now: this rebuild is instant
+            try:
+                rebuild_corpus_indices()
+            finally:
+                _embed_inline = False
+        metrics.record_event("embedding_warm_success")
+        logger.info("Neural embeddings ready after %.0fs; retrieval switched to %s.",
+                    time.perf_counter() - t0, state.dense_backend)
+
+    threading.Thread(target=work, name="embedding-warmup", daemon=True).start()
+
+
 def rebuild_corpus_indices() -> None:
     """Rebuild retrieval indices, knowledge graph, agent, and precomputed caches."""
+    with _rebuild_lock:
+        _rebuild_corpus_indices()
+
+
+def _rebuild_corpus_indices() -> None:
     chunker = SectionAwareChunker()
     all_chunks = []
     for d in state.documents.values():
@@ -136,19 +182,28 @@ def rebuild_corpus_indices() -> None:
 
     bm25 = BM25Retriever(all_chunks)
     dense = None
+    warming = False
     if os.environ.get("NVIDIA_API_KEY") and os.environ.get("CONTRACTLENS_DENSE", "nvidia").lower() == "nvidia":
         try:
             from src.retrieval.neural_dense import NvidiaEmbeddingRetriever
             dense = NvidiaEmbeddingRetriever()
-            dense.index(all_chunks)
-            state.dense_backend = f"nvidia:{dense.model}"
+            missing = dense.missing_count(all_chunks)
+            if missing and not _embed_inline:
+                # Embedding through the API takes minutes for a fresh corpus. Serve now
+                # with BM25 + LSA and switch to neural embeddings when they are ready,
+                # instead of failing health checks while the service waits.
+                _warm_embeddings_in_background(all_chunks, missing)
+                dense, warming = None, True
+            else:
+                dense.index(all_chunks)
+                state.dense_backend = f"nvidia:{dense.model}"
         except Exception as exc:
             logger.warning("Neural embeddings unavailable (%s); using LSA dense retrieval.", exc)
             dense = None
     if dense is None:
         dense = LSADenseRetriever(n_components=min(30, max(2, len(all_chunks))), random_state=42)
         dense.index(all_chunks)
-        state.dense_backend = 'lsa'
+        state.dense_backend = "lsa (neural embeddings warming up)" if warming else "lsa"
     hybrid = HybridRRFRetriever(lexical_retriever=bm25, dense_retriever=dense, rrf_k=60)
     resolver = EvidenceResolver(list(state.documents.values()))
 
@@ -347,10 +402,18 @@ def get_health() -> Response:
         problems.append("corpus not loaded")
     if llm.get("mode") == "live" and model_ok is False:
         problems.append(f"LLM model unavailable: {(llm.get('model_check') or {}).get('reason')}")
+    warnings = []
+    check = llm.get("model_check") or {}
+    if check.get("failover"):
+        warnings.append(
+            f"Configured LLM model '{check.get('configured_model')}' is unavailable; "
+            f"running on fallback model '{check.get('model')}'. Update NVIDIA_MODEL_NAME."
+        )
     summary = metrics.summary()
     body = {
         "status": "healthy" if not problems else "degraded",
         "problems": problems,
+        "warnings": warnings,
         "loaded_documents": len(state.documents),
         "total_obligations": len(state.obligations),
         "total_events": len(state.lifecycle_events),
@@ -476,9 +539,13 @@ async def upload_contract(
         safe_filename = Path(f.filename).name
         if not safe_filename or ".." in safe_filename or "/" in safe_filename or "\\" in safe_filename:
             raise HTTPException(status_code=400, detail=f"Invalid filename or path traversal detected in '{f.filename}'.")
-        contents = await f.read()
-        if len(contents) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail=f"File '{safe_filename}' exceeds 25MB limit ({len(contents)/(1024*1024):.1f}MB).")
+        # Read in pieces and stop at the limit, so an oversized file is never held in memory.
+        buf = bytearray()
+        while piece := await f.read(1 << 20):
+            buf.extend(piece)
+            if len(buf) > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail=f"File '{safe_filename}' exceeds 25MB limit.")
+        contents = bytes(buf)
         if len(contents) < 5 or not contents.startswith(b"%PDF-"):
             raise HTTPException(status_code=400, detail=f"Corrupted or invalid PDF in '{safe_filename}': missing '%PDF-' magic bytes.")
         digest = hashlib.sha256(contents).hexdigest()
@@ -530,6 +597,8 @@ async def upload_contract(
 
             ingestion_stage = "INDEXING"
             await asyncio.to_thread(rebuild_corpus_indices)
+            for safe_filename, _ in validated_files:
+                corpus_store.record_upload(safe_filename)
             metrics.record_event("ingestion_success", len(results))
         except Exception as e:
             logger.exception("Failed during ingestion stage %s", ingestion_stage)
@@ -566,8 +635,10 @@ async def upload_contract(
 
 @app.post("/api/contracts/clear", dependencies=[Depends(require_role("admin"))])
 async def clear_contracts() -> Dict[str, Any]:
-    """Unload all contracts from memory (files on disk are kept; a restart reloads them)."""
+    """Remove all contracts from the corpus. The clear survives a restart; no file is
+    deleted, and POST /api/contracts/restore brings everything back."""
     async with state.lock:
+        corpus_store.record_clear(list(state.sources.values()))
         clear_corpus_state()
         state.sources.clear()
         return {
@@ -577,9 +648,23 @@ async def clear_contracts() -> Dict[str, Any]:
         }
 
 
+@app.post("/api/contracts/restore", dependencies=[Depends(require_role("admin"))])
+async def restore_contracts() -> Dict[str, Any]:
+    """Undo removals and clears: reload every built-in contract and every kept upload."""
+    async with state.lock:
+        corpus_store.restore_all()
+        state.is_loaded = False
+        await asyncio.to_thread(load_corpus_state)
+        return {"status": "success", "loaded_documents": len(state.documents)}
+
+
 @app.delete("/api/contracts/{document_id}", dependencies=[Depends(require_role("admin"))])
 async def delete_contract(document_id: str) -> Dict[str, Any]:
-    """Remove one contract; deletes its file only if it was an upload."""
+    """Remove one contract for good.
+
+    An uploaded file is deleted. A built-in contract's file is kept (Data/raw is never
+    modified) and the removal is recorded, so it does not come back after a restart.
+    """
     async with state.lock:
         if document_id not in state.documents:
             raise HTTPException(status_code=404, detail=f"Document '{document_id}' not found in active corpus.")
@@ -589,8 +674,10 @@ async def delete_contract(document_id: str) -> Dict[str, Any]:
         state.lifecycle_events = [ev for ev in state.lifecycle_events if ev.evidence.document_id != document_id]
         src = state.sources.pop(document_id, None)
         try:
-            if src is not None and src.resolve().parent == corpus_store.uploads_dir().resolve():
-                src.unlink(missing_ok=True)
+            if src is not None:
+                corpus_store.record_removal(src)
+                if corpus_store.is_upload(src):
+                    src.unlink(missing_ok=True)
         except Exception:
             logger.warning("Could not delete uploaded file for %s", document_id)
         await asyncio.to_thread(rebuild_corpus_indices)

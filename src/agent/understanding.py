@@ -313,19 +313,11 @@ class ContractQueryUnderstander:
         # 3. Extract Role Candidates & Resolve Against Contract
         role_candidates = cls._extract_and_resolve_roles(raw_query, doc_id, catalog)
 
-        # Dynamic Role Boundary Inversion Check:
-        # If query asks about party X as "customer obligations" when party X is registered as SUPPLIER
-        if doc_id and catalog and hasattr(catalog, "roles"):
-            doc_roles = catalog.roles.get(doc_id, {})
-            for party_name, canonical_role in doc_roles.items():
-                p_short = party_name.split(",")[0].lower()
-                if p_short in q_lower:
-                    if canonical_role == CanonicalRole.SUPPLIER and any(r in q_lower for r in ["customer obligations", "buyer obligations"]):
-                        expanded = ExpandedQuery(original_query=raw_query, expanded_query=raw_query, notes=f"Inverted role: {party_name} is supplier, not customer")
-                        return QueryUnderstanding(original_query=raw_query, intent=QueryIntent.UNANSWERABLE, is_unanswerable=True, target_document_id=doc_id, expanded_query=expanded)
-                    elif canonical_role in (CanonicalRole.BUYER, CanonicalRole.CUSTOMER) and any(r in q_lower for r in ["supplier obligations", "vendor obligations", "as the supplier"]):
-                        expanded = ExpandedQuery(original_query=raw_query, expanded_query=raw_query, notes=f"Inverted role: {party_name} is customer, not supplier")
-                        return QueryUnderstanding(original_query=raw_query, intent=QueryIntent.UNANSWERABLE, is_unanswerable=True, target_document_id=doc_id, expanded_query=expanded)
+        # (A former "role inversion" rule refused questions containing a few fixed phrases
+        # such as "as the supplier" with no evidence at all. It only covered those phrases
+        # and gave an empty refusal. A question that puts a party in a role is now answered
+        # from the contract's own party definitions: see ROLE_ASSERTION in src/agent/agent.py
+        # and the premise-check rule in src/rag/prompts.py.)
 
         # 4. Extract Temporal Cues
         temporal_cues = cls._extract_temporal_cues(raw_query)

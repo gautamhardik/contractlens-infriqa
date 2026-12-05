@@ -75,7 +75,7 @@ class LayeredRoleResolver:
         for party in parties:
             for role, syns in cls.ROLE_KEYWORDS.items():
                 for s in syns:
-                    pattern = rf'\b{re.escape(party)}[^\.\;]{{0,100}}?\((?:the\s+)?[\'\"\“]?{re.escape(s)}[\'\"\”]?\)'
+                    pattern = rf'\b{re.escape(party)}[^;(]{{0,220}}?\((?:the\s+)?[\'\"\“]?{re.escape(s)}[\'\"\”]?\)'
                     if re.search(pattern, preamble_text, re.IGNORECASE):
                         resolved[party] = role
                         break
@@ -113,13 +113,40 @@ class LayeredRoleResolver:
             elif "services" in ctype or "msa" in ctype:
                 p1, p2 = parties[0], parties[1]
                 if p1 not in resolved and p2 not in resolved:
-                    resolved[p1] = CanonicalRole.CUSTOMER
-                    resolved[p2] = CanonicalRole.SERVICE_PROVIDER
+                    # Who provides the services is read from the contract ("X shall perform
+                    # the Services"). Party order is only a last resort: it put Access, the
+                    # service provider in the Access-E*TRADE MSA, down as the customer.
+                    provider = cls._provider_by_evidence(doc, preamble_text, p1, p2)
+                    if provider == p1:
+                        resolved[p1] = CanonicalRole.SERVICE_PROVIDER
+                        resolved[p2] = CanonicalRole.CUSTOMER
+                    else:
+                        resolved[p1] = CanonicalRole.CUSTOMER
+                        resolved[p2] = CanonicalRole.SERVICE_PROVIDER
             elif "license" in ctype:
                 p1, p2 = parties[0], parties[1]
                 if p1 not in resolved and p2 not in resolved:
                     resolved[p1] = CanonicalRole.LICENSOR
                     resolved[p2] = CanonicalRole.LICENSEE
+
+        # --- Tier 3b: counterpart of a role the contract states ---
+        # With two parties and one role established from the text, the other party
+        # holds the opposite role.
+        if len(parties) == 2 and len(resolved) == 1:
+            known = next(iter(resolved))
+            other = parties[0] if parties[1] == known else parties[1]
+            counterpart = {
+                CanonicalRole.SUPPLIER: CanonicalRole.BUYER,
+                CanonicalRole.BUYER: CanonicalRole.SUPPLIER,
+                CanonicalRole.SERVICE_PROVIDER: CanonicalRole.CUSTOMER,
+                CanonicalRole.CUSTOMER: CanonicalRole.SUPPLIER if "supply" in ctype else CanonicalRole.SERVICE_PROVIDER,
+                CanonicalRole.LICENSOR: CanonicalRole.LICENSEE,
+                CanonicalRole.LICENSEE: CanonicalRole.LICENSOR,
+                CanonicalRole.LENDER: CanonicalRole.BORROWER,
+                CanonicalRole.BORROWER: CanonicalRole.LENDER,
+            }.get(resolved[known])
+            if counterpart:
+                resolved[other] = counterpart
 
         # --- Tier 4: Party-role lexical evidence in operative clauses ---
         if len(resolved) < len(parties) and doc:
@@ -138,6 +165,37 @@ class LayeredRoleResolver:
         # Tier 5 (Obligation actor context) is strictly a weak supporting signal and cannot
         # independently resolve an ambiguous role.
         return resolved
+
+    _PROVIDER_VERBS = r"(?:shall|will|agrees?\s+to)\s+(?:provide|perform|render|deliver|furnish|manufacture|supply)"
+
+    @classmethod
+    def _aliases(cls, party: str, preamble_text: str) -> Set[str]:
+        """Names the contract uses for a party: its first word and its defined short name."""
+        aliases = set()
+        first = re.split(r"[\s,]+", party.strip())[0]
+        if len(first) >= 3:
+            aliases.add(first)
+        m = re.search(rf'{re.escape(party)}[^;(]{{0,220}}?\((?:hereinafter\s+)?(?:the\s+)?[\'"“]([^\'"”]{{2,30}})[\'"”]\)',
+                      preamble_text, re.IGNORECASE)
+        if m:
+            aliases.add(m.group(1).strip())
+        return aliases
+
+    @classmethod
+    def _provider_by_evidence(cls, doc: Optional[CanonicalDocument], preamble_text: str, p1: str, p2: str) -> Optional[str]:
+        """The party the contract says performs the services, or None if the text does not show it."""
+        if not doc:
+            return None
+        text = " ".join(b.normalized_text for pg in doc.pages[:4] for b in pg.blocks if not b.is_sec_noise)
+        counts = {}
+        for party in (p1, p2):
+            counts[party] = sum(
+                len(re.findall(rf"\b{re.escape(a)}\s+{cls._PROVIDER_VERBS}\b", text, re.IGNORECASE))
+                for a in cls._aliases(party, preamble_text)
+            )
+        if counts[p1] == counts[p2]:
+            return None
+        return p1 if counts[p1] > counts[p2] else p2
 
 
 # ==============================================================================

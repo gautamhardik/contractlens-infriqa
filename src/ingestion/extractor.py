@@ -288,6 +288,23 @@ class ContractIntelligenceExtractor:
         corp_suffix = r'(?:Inc|LLC|Corp|Corporation|Co|Ltd|Pty\s+Ltd|L\.P\.|N\.A\.)(?:\b|\.)'
         noise_prefix = re.compile(r'^(?:(?:is\s+)?entered\s+into\s+)?(?:by\s+and\s+between|between|by\s+and\s+among|and|,)\s+', re.IGNORECASE)
 
+        # Cover-page layout: the title page lists the parties on separate lines
+        #   BY AND BETWEEN / <party> / AND / <party>
+        # which the sentence patterns below never see.
+        for i, b in enumerate(preamble_blocks[:-3]):
+            if b.normalized_text.strip().lower() not in ("by and between", "between", "by and among"):
+                continue
+            first, joiner, second = preamble_blocks[i + 1:i + 4]
+            if joiner.normalized_text.strip().lower() != "and":
+                continue
+            for pb in (first, second):
+                name = pb.normalized_text.strip().rstrip(",")
+                if 3 < len(name) <= 90 and name.lower() not in ("and", "recitals"):
+                    parties.append(ContractParty(name=name, raw_text=name[:100], evidence=pb.to_evidence_ref(doc.filename)))
+            if len(parties) >= 2:
+                return parties
+            parties = []
+
         for b in preamble_blocks:
             t = b.normalized_text
             # Skip confidential treatment legends or SEC filing notices
@@ -302,7 +319,12 @@ class ContractIntelligenceExtractor:
             cand_matches = re.findall(rf'([A-Za-z0-9\*\.\'\-]+(?:\s+[A-Za-z0-9\*\.\'\-]+)*?,\s*{corp_suffix}|[A-Za-z0-9\*\.\'\-]+(?:\s+[A-Za-z0-9\*\.\'\-]+)*?\s+{corp_suffix})', t, re.IGNORECASE)
             found_names = []
             for raw_cand in cand_matches:
-                cand = noise_prefix.sub('', raw_cand).strip()
+                # Keep only the name: drop a leading sentence up to "by and between", stray
+                # punctuation from the previous name, and a leading "and".
+                cand = re.sub(r"^[.,;:\s]+", "", raw_cand)
+                cand = re.sub(r"(?is)^.*\b(?:by\s+and\s+between|by\s+and\s+among|between|among)\s+", "", cand)
+                cand = re.sub(r"(?i)^and\s+", "", cand)
+                cand = noise_prefix.sub('', cand).strip()
                 if cand.lower().startswith(('a delaware', 'a texas', 'a california', 'a new york', 'the ', 'each a ', 'either a ')):
                     continue
                 clean = self._clean_party_name(cand)
@@ -393,8 +415,18 @@ class ContractIntelligenceExtractor:
         return sorted(list(schedules))[:10]  # Top 10
 
     def _clean_party_name(self, raw: str) -> Optional[str]:
-        """Cleans and isolates corporate entity names."""
+        """Cleans and isolates corporate entity names; returns None for fragments that are not names."""
         clean = raw.strip()
+        clean = re.sub(r"^(?:\d{1,2}\.\s+|\d{4}\s+by\s+|[.,;:]\s*)+", "", clean).strip()  # list numbers, "2022 by", stray punctuation
+        owner = re.search(r"(?i)\b(?:subsidiary|affiliate|division)\s+of\s+(.+)$", clean)
+        if owner:  # "a wholly-owned subsidiary of ACCESS Co., Ltd" names ACCESS Co., Ltd
+            clean = owner.group(1).strip()
+        # Descriptions and sentence fragments, not names: "a Florida corporation",
+        # "previously known as ...", "to the Chief Compliance Officer of ...".
+        if re.match(r"(?i)^(?:an?|the|to|of|each|either|previously|formerly|hereinafter|its|and|or)\b", clean):
+            return None
+        if len(re.sub(r"(?i)\b(?:inc|llc|ltd|corp|corporation|co|limited|pty)\b|[^A-Za-z0-9]", "", clean)) < 3:
+            return None  # only a corporate suffix is left, e.g. ". Ltd"
         # Cut off after corporate suffixes
         m = re.search(r'(.*?,\s*(?:Inc\.|LLC|Corp\.|Corporation|Co\.|Ltd\.|Pty\s+Ltd|L\.P\.|N\.A\.))', clean, re.IGNORECASE)
         if m:

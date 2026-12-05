@@ -26,6 +26,40 @@ from src.agent.tools import ToolRegistry, BuildGroundedAnswerArgs
 from src.graph.query import QueryResultItem
 
 
+def merge_grounding_spans(accumulated_spans: List[EvidenceSpan], passage_spans: List[EvidenceSpan]) -> List[EvidenceSpan]:
+    """Structured-fact spans first, then every span of the retrieved passages.
+
+    A structured span that only repeats a block already inside a retrieved passage is
+    dropped: the passage carries the same text with its context. Doing it the other
+    way round removed the block from its passage, and when the structured spans were
+    then capped the clause that answered the question never reached the model.
+    """
+    passage_ids = {id(sp) for sp in passage_spans}
+    passage_text = {
+        (sp.document_id, sp.page_number, sp.block_id): (sp.raw_text or "").strip()
+        for sp in passage_spans
+    }
+    merged: List[EvidenceSpan] = []
+    seen = set()
+    for sp in accumulated_spans:
+        if id(sp) in passage_ids:
+            continue
+        key = (sp.document_id, sp.page_number, sp.block_id)
+        text = (sp.raw_text or "").strip()
+        if (key, text) in seen or (key in passage_text and text and text in passage_text[key]):
+            continue
+        seen.add((key, text))
+        merged.append(sp)
+    seen_passage = set()
+    for sp in passage_spans:
+        key = (sp.document_id, sp.page_number, sp.block_id)
+        if key in seen_passage:
+            continue
+        seen_passage.add(key)
+        merged.append(sp)
+    return merged
+
+
 class AgentExecutor:
     """Safe, bounded tool execution engine for ContractLens."""
 
@@ -206,16 +240,7 @@ class AgentExecutor:
         # whenever a search had also run.
         grounding_bundle = None
         if active_bundle is not None:
-            seen_blocks = set()
-            merged_spans = []
-            bundle_span_ids = {id(sp) for sp in active_bundle.evidence_spans}
-            structured = [sp for sp in accumulated_spans if id(sp) not in bundle_span_ids]
-            for sp in structured + list(active_bundle.evidence_spans):
-                key = (sp.document_id, sp.page_number, sp.block_id)
-                if key in seen_blocks:
-                    continue
-                seen_blocks.add(key)
-                merged_spans.append(sp)
+            merged_spans = merge_grounding_spans(accumulated_spans, active_bundle.evidence_spans)
             grounding_bundle = active_bundle.model_copy(update={
                 "evidence_spans": merged_spans,
                 "total_spans": len(merged_spans),
@@ -265,6 +290,10 @@ class AgentExecutor:
                 metadata={
                     "total_steps": len(steps),
                     "answer_mode": final_grounded.answer_mode,
+                    # Extractive answers (no LLM, or the LLM failed) are verbatim quotes:
+                    # the text is in the contract, but nothing checked that it answers
+                    # the question. "supported" then only means "quoted accurately".
+                    "answers_question_checked": final_grounded.answer_mode == "llm",
                     **{k: v for k, v in (ground_res.metadata or {}).items() if k in ("provider", "llm_error", "generation_latency_ms")},
                 }
             )

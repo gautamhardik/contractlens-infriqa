@@ -46,7 +46,7 @@ Every response carries `X-Request-ID`; JSON logs (`CONTRACTLENS_LOG_FORMAT=json`
 4. Run the quality gate before announcing the fix: `python scripts/evaluate.py llm out.json --gate`.
 
 ### Slow first start
-Startup is dominated by PDF parsing. The Docker image pre-parses the built-in corpus (`scripts/build_parse_cache.py`), so a container loads 18 contracts in seconds. Uploaded contracts are parsed once and cached under `Data/cache` (mount a volume to keep it). If `corpus_load_seconds` is large, check the cache directory is writable.
+Startup is dominated by PDF parsing. The Docker image pre-parses the built-in corpus (`scripts/build_parse_cache.py`), so a container loads 18 contracts in seconds. Uploaded contracts are parsed once; their parse cache, their embedding vectors and the corpus manifest are kept in `Data/uploads/.state`, next to the uploaded PDFs. Mount persistent storage at `/app/Data/uploads` (the image declares it as a volume) and uploads, upload order (document ids) and removals survive restarts and redeploys. Without persistent storage only the built-in contracts come back. Removing a built-in contract records the removal in the manifest and leaves the file in `Data/raw`; upload the same PDF again to restore it. `POST /api/contracts/clear` removes every contract from the corpus and the clear survives a restart; no file is deleted. `POST /api/contracts/restore` (admin) undoes all removals and clears and reloads the full corpus. If `corpus_load_seconds` is large, check the cache directory is writable.
 
 ### Answers marked "Not found in contracts" for facts that exist
 1. Check the question names the contract clearly; the resolver only scopes when one contract clearly wins (`src/catalog/doc_resolver.py`).

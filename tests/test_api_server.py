@@ -92,3 +92,8 @@ def test_clear_contracts_endpoint(client):
     h_res = client.get("/api/health")
     assert h_res.status_code == 200
     assert h_res.json()["loaded_documents"] == 0
+
+    # The clear is durable; restore undoes it and reloads the corpus.
+    r_res = client.post("/api/contracts/restore")
+    assert r_res.status_code == 200
+    assert r_res.json()["loaded_documents"] > 0

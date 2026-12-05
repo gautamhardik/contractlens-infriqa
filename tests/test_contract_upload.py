@@ -15,8 +15,12 @@ from src.api.server import app, state, load_corpus_state
 
 @pytest.fixture(scope="module")
 def client():
+    # Start from a known two-contract corpus whatever earlier test modules loaded, so the
+    # PDF uploaded below is not already present (identical content is rejected with 409).
+    state.is_loaded = False
     load_corpus_state(max_docs=2)
-    return TestClient(app)
+    yield TestClient(app)
+    state.is_loaded = False  # later modules load the corpus they need
 
 
 def test_upload_rejects_non_pdf(client):
@@ -31,13 +35,12 @@ def test_upload_rejects_non_pdf(client):
 
 def test_upload_ingests_contract_dynamically(client):
     """Verify that uploading a valid PDF ingests it, extracts intelligence, and updates state."""
-    raw_pdf = Path("Data/raw/Turtle Beach-Foxconn MSA.pdf")
-    if not raw_pdf.exists():
-        # Fallback to any existing PDF
-        pdfs = list(Path("Data/raw").glob("*.pdf"))
-        if not pdfs:
-            pytest.skip("No PDF found in Data/raw")
-        raw_pdf = pdfs[0]
+    # A contract that is not one of the two already loaded (identical content is a 409).
+    loaded = {p.name for p in state.sources.values()}
+    pdfs = [p for p in sorted(Path("Data/raw").glob("*.pdf"), key=lambda q: q.name) if p.name not in loaded]
+    if not pdfs:
+        pytest.skip("No unloaded PDF found in Data/raw")
+    raw_pdf = next((p for p in pdfs if p.name.startswith("Turtle Beach")), pdfs[0])
 
     with open(raw_pdf, "rb") as f:
         pdf_bytes = f.read()

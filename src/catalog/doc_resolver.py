@@ -34,8 +34,12 @@ _TYPE_CUES: Sequence[Tuple[str, str]] = (
 )
 
 
+PARTY_WEIGHT = 2.0
+
+
 def _norm(text: str) -> str:
     text = text.lower().replace("*", "").replace("’", "'")
+    text = re.sub(r"'s\b", "", text)  # "Access's books" must still match the party "Access"
     return re.sub(r"[^a-z0-9']+", " ", text)
 
 
@@ -55,11 +59,13 @@ def rank_documents(query: str, catalog: Any) -> List[Tuple[str, float]]:
     parties: Dict[str, Sequence[str]] = dict(getattr(catalog, "parties", {}) or {})
 
     doc_tokens: Dict[str, Set[str]] = {}
+    party_tokens: Dict[str, Set[str]] = {}
     for did, doc in docs.items():
         toks = _tokens(getattr(doc, "filename", "") or "")
+        party_tokens[did] = set()
         for p in parties.get(did, ()) or ():
-            toks |= _tokens(p)
-        doc_tokens[did] = toks
+            party_tokens[did] |= _tokens(p)
+        doc_tokens[did] = toks | party_tokens[did]
 
     n = len(docs)
     df: Dict[str, int] = {}
@@ -78,7 +84,9 @@ def rank_documents(query: str, catalog: Any) -> List[Tuple[str, float]]:
             scored.append((did, 100.0))
             continue
         overlap = q_toks & doc_tokens[did]
-        score = sum(math.log(1 + n / df[t]) for t in overlap)
+        # A party named in the question identifies the contract more reliably than a
+        # word from the file name (files are often named loosely), so it counts for more.
+        score = sum(math.log(1 + n / df[t]) * (PARTY_WEIGHT if t in party_tokens[did] else 1.0) for t in overlap)
         if score > 0:
             fname = (getattr(doc, "filename", "") or "").lower()
             for q_pat, f_pat in _TYPE_CUES:
@@ -106,6 +114,26 @@ def resolve_document(query: str, catalog: Any, margin: float = 0.5) -> Optional[
     if best > 0 and best - second >= margin:
         return best_id
     return None
+
+
+def plausible_documents(query: str, catalog: Any, rel: float = 0.6, max_docs: int = 4) -> List[str]:
+    """Small set of contracts a question could be about when no single one is clear.
+
+    Used to narrow retrieval for questions such as "the Access-E*TRADE Amendment and the
+    original Agreement" (two related documents) or "Access's books and records" (several
+    contracts with the same party). Returns [] unless the name evidence is distinctive
+    and the candidate set is small, so an incidental word never narrows the search.
+    """
+    docs = getattr(catalog, "documents", {}) or {}
+    ranked = [r for r in rank_documents(query, catalog) if r[1] > 0]
+    if not ranked or len(docs) <= 1:
+        return []
+    top = ranked[0][1]
+    # Weakest acceptable evidence: one name token shared by at most three contracts.
+    if top < math.log(1 + len(docs) / 3.0) - 1e-3:
+        return []
+    candidates = [did for did, s in ranked if s >= top * rel]
+    return candidates if len(candidates) <= max_docs else []
 
 
 def resolve_documents(query: str, catalog: Any, rel: float = 0.6) -> List[str]:

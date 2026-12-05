@@ -100,6 +100,19 @@ class NvidiaNIMProvider(BaseLLMProvider):
     ):
         self.api_key = api_key or os.environ.get("NVIDIA_API_KEY", "")
         self.model_name = model_name or os.environ.get("NVIDIA_MODEL_NAME") or DEFAULT_MODEL
+        # Providers retire models with little notice. If the configured model is gone,
+        # the next listed model takes over; the switch is logged, counted and shown in
+        # /api/health, so it is never silent.
+        self.configured_model = self.model_name
+        listed = os.environ.get("NVIDIA_FALLBACK_MODELS")
+        candidates = listed.split(",") if listed is not None else [DEFAULT_MODEL]
+        self.fallback_models = [c.strip() for c in candidates if c.strip() and c.strip() != self.model_name]
+        # NVIDIA_THINKING=off sends chat_template_kwargs.enable_thinking=false: the model
+        # answers without hidden reasoning (several times faster; measure accuracy first).
+        self.thinking = os.environ.get("NVIDIA_THINKING", "on").strip().lower() not in ("off", "false", "0", "no")
+        self._kwargs_rejected = False
+        self.failover_reason: Optional[str] = None
+        self._switch_lock = threading.Lock()
         self.timeout_seconds = float(timeout_seconds or os.environ.get("NVIDIA_TIMEOUT_SECONDS", "45"))
         self.max_tokens = int(max_tokens or os.environ.get("NVIDIA_MAX_TOKENS", "1500"))
         self.max_retries = max(1, max_retries)
@@ -107,6 +120,25 @@ class NvidiaNIMProvider(BaseLLMProvider):
     @property
     def name(self) -> str:
         return f"nvidia:{self.model_name}"
+
+    def _fail_over(self, failed_model: str, reason: str, offered: Optional[set] = None) -> bool:
+        """Switch to the next fallback model. Returns False when none is left."""
+        with self._switch_lock:
+            if self.model_name != failed_model:
+                return True  # another request already switched
+            for candidate in self.fallback_models:
+                if offered is not None and candidate not in offered:
+                    continue
+                self.fallback_models = [c for c in self.fallback_models if c != candidate]
+                self.model_name = candidate
+                self.failover_reason = f"{failed_model}: {reason}"
+                logger.error("LLM model '%s' is unavailable (%s); now using fallback model '%s'. "
+                             "Update NVIDIA_MODEL_NAME.", failed_model, reason, candidate)
+                m = _metrics()
+                if m:
+                    m.record_event("llm_model_failover")
+                return True
+            return False
 
     def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         req = urllib.request.Request(
@@ -135,20 +167,44 @@ class NvidiaNIMProvider(BaseLLMProvider):
             "temperature": 0.0,
             "max_tokens": self.max_tokens,
         }
+        if not self.thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         m = _metrics()
         last_error = "unknown error"
-        for attempt in range(1, self.max_retries + 1):
+        attempt = 0
+        while attempt < self.max_retries:
+            attempt += 1
+            payload["model"] = self.model_name
             t0 = time.perf_counter()
             try:
                 body = self._post(payload)
                 elapsed = time.perf_counter() - t0
                 usage = body.get("usage") or {}
                 msg = ((body.get("choices") or [{}])[0].get("message") or {})
-                content = msg.get("content") or msg.get("reasoning_content") or ""
+                content = (msg.get("content") or "").strip()
                 if m:
-                    m.record_llm_call(purpose, self.model_name, "ok", elapsed,
+                    m.record_llm_call(purpose, self.model_name, "ok" if content else "empty", elapsed,
                                       int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
-                return content
+                finish = (body.get("choices") or [{}])[0].get("finish_reason")
+                if content and finish == "length" and payload["max_tokens"] < self.max_tokens * 2:
+                    # The answer was cut off at the token limit: ask again with more room
+                    # once, rather than return half a sentence.
+                    payload["max_tokens"] = self.max_tokens * 2
+                    attempt -= 1
+                    continue
+                if content:
+                    return content
+                # The model used its whole budget on hidden reasoning and wrote no answer.
+                # Its reasoning text is not an answer and must never be shown as one.
+                # Ask once more with reasoning switched off, which always leaves room
+                # for the answer; doubling the budget did not (3000 tokens of reasoning
+                # were observed on a 1500-token budget).
+                last_error = "model returned reasoning but no answer text"
+                if "chat_template_kwargs" not in payload:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    attempt -= 1
+                    continue
+                break
             except urllib.error.HTTPError as he:
                 elapsed = time.perf_counter() - t0
                 detail = he.read().decode("utf-8", errors="ignore")[:300]
@@ -156,6 +212,18 @@ class NvidiaNIMProvider(BaseLLMProvider):
                 if m:
                     m.record_llm_call(purpose, self.model_name, f"http_{he.code}", elapsed, error=last_error)
                 logger.warning("NVIDIA NIM %s (attempt %d/%d, model %s)", last_error, attempt, self.max_retries, self.model_name)
+                if he.code in (404, 410):  # model retired or unknown: try the next one now
+                    if self._fail_over(payload["model"], f"HTTP {he.code}"):
+                        attempt = 0
+                        continue
+                    break
+                if he.code == 400 and "chat_template_kwargs" in payload and not self._kwargs_rejected:
+                    # This model does not accept the reasoning switch: send without it.
+                    self._kwargs_rejected = True
+                    self.thinking = True
+                    payload.pop("chat_template_kwargs")
+                    attempt -= 1
+                    continue
                 if he.code not in (408, 429, 500, 502, 503, 504):
                     break
             except Exception as ex:  # timeouts, connection resets
@@ -182,10 +250,16 @@ class NvidiaNIMProvider(BaseLLMProvider):
                 req = urllib.request.Request(f"{BASE_URL}/models", headers={"Authorization": f"Bearer {self.api_key}"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     ids = {d.get("id") for d in json.loads(resp.read().decode("utf-8")).get("data", [])}
+                if self.model_name not in ids:
+                    self._fail_over(self.model_name, "not offered by endpoint", offered=ids)
+                    result["model"] = self.model_name
                 result.update(available=self.model_name in ids,
                               reason=None if self.model_name in ids else "model not offered by endpoint (retired or misspelled)")
             except Exception as ex:
                 result.update(available=None, reason=f"could not check: {type(ex).__name__}")
+        result.update(configured_model=self.configured_model,
+                      failover=self.model_name != self.configured_model,
+                      failover_reason=self.failover_reason)
         with self._model_check_lock:
-            self._model_check[self.model_name] = result
+            self._model_check[result["model"]] = result
         return result

@@ -8,7 +8,8 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # Uploaded contracts and the embedding cache survive restarts and redeploys.
+      # Uploaded contracts, their parse/embedding caches and the corpus manifest
+      # (Data/uploads/.state) survive restarts and redeploys.
       - contractlens-uploads:/app/Data/uploads
     restart: unless-stopped
 volumes:

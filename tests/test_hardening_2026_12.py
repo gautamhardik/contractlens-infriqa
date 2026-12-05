@@ -172,6 +172,44 @@ def test_cross_contract_question_returns_both():
     assert "doc_03" in got and "doc_01" in got
 
 
+# --- Retired model fails over to a listed fallback ----------------------------
+
+def _provider_with_models(monkeypatch, gone, fallbacks):
+    import io
+    import urllib.error
+    from src.rag.nvidia_provider import NvidiaNIMProvider
+
+    monkeypatch.setenv("NVIDIA_FALLBACK_MODELS", ",".join(fallbacks))
+    prov = NvidiaNIMProvider(api_key="k", model_name="old/model")
+    used = []
+
+    def fake_post(payload):
+        used.append(payload["model"])
+        if payload["model"] in gone:
+            raise urllib.error.HTTPError("u", 410, "Gone", {}, io.BytesIO(b"end of life"))
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(prov, "_post", fake_post)
+    return prov, used
+
+
+def test_retired_model_fails_over(monkeypatch):
+    prov, used = _provider_with_models(monkeypatch, {"old/model"}, ["new/model"])
+    assert prov.generate("s", "u") == "{}"
+    assert used == ["old/model", "new/model"]
+    assert prov.model_name == "new/model" and prov.configured_model == "old/model"
+    assert "410" in prov.failover_reason
+    prov.generate("s", "u")
+    assert used[-1] == "new/model"  # stays on the working model
+
+
+def test_no_fallback_left_raises(monkeypatch):
+    prov, used = _provider_with_models(monkeypatch, {"old/model", "new/model"}, ["new/model"])
+    with pytest.raises(LLMUnavailableError):
+        prov.generate("s", "u")
+    assert used == ["old/model", "new/model"]
+
+
 # --- Parse cache (C6) ----------------------------------------------------------
 
 def test_parse_cache_roundtrip(tmp_path, monkeypatch):

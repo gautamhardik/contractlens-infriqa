@@ -99,7 +99,9 @@ class FakeLLMProvider(BaseLLMProvider):
                 for line in ev_lines:
                     line_lower = line.lower()
                     score = sum(1 for kw in q_keywords if kw in line_lower)
-                    if score > 0:
+                    # One shared word is not evidence that a line answers the question:
+                    # with a longer question, require at least two before quoting it.
+                    if score >= (2 if len(q_keywords) >= 4 else 1):
                         # Clean up punctuation
                         clean_line = line.strip().strip("-*• ")
                         if len(clean_line) > 30:
@@ -294,6 +296,12 @@ class GroundedAnswerGenerator:
         error = None
         try:
             raw_output = self.provider.generate(SYSTEM_GROUNDING_PROMPT, user_prompt)
+            if mode == "llm" and not _has_answer_json(raw_output):
+                # Free text instead of the answer object (usually the model thinking
+                # aloud). Ask once more; if it still is not an answer, do not present it.
+                raw_output = self.provider.generate(SYSTEM_GROUNDING_PROMPT, user_prompt)
+                if not _has_answer_json(raw_output):
+                    raise LLMUnavailableError("model did not return an answer object")
         except Exception as e:  # live LLM unavailable: answer extractively and say so
             error = f"{type(e).__name__}: {e}"[:300]
             mode = "fallback"
@@ -303,6 +311,10 @@ class GroundedAnswerGenerator:
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         return CandidateAnswer(answer_text, claims, evidence_map, latency_ms, mode,
                                getattr(self.provider, "name", type(self.provider).__name__), error)
+
+
+def _has_answer_json(raw_output: str) -> bool:
+    return bool(re.search(r'"answer"\s*:', raw_output or ""))
 
 
 def parse_answer_payload(raw_output: str) -> Tuple[str, List[GroundedClaim]]:
@@ -340,6 +352,8 @@ def parse_answer_payload(raw_output: str) -> Tuple[str, List[GroundedClaim]]:
                 answer_text = json.loads(f'"{m.group(1)}"')
             except Exception:
                 answer_text = m.group(1).replace('\\"', '"').replace("\\n", "\n")
+            if not raw.rstrip().endswith("}"):  # the reply stopped mid-object: say so
+                answer_text = answer_text.rstrip() + "\n\n_(This answer reached the length limit and may be incomplete.)_"
         else:
             answer_text = raw
 

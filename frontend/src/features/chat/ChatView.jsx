@@ -312,10 +312,15 @@ export default function ChatView({
                           </button>
                           {msg.grounding_status && (() => {
                             const s = String(msg.grounding_status).toLowerCase();
-                            const tone = s === 'supported' ? 'success'
+                            // Without a working language model the answer is a set of verbatim quotes.
+                            // They are accurate quotes, but nothing checked that they answer the question,
+                            // so they must not be shown as "verified".
+                            const extractive = msg.answer_mode === 'fallback' || msg.answer_mode === 'offline';
+                            const quotedOnly = extractive && (s === 'supported' || s === 'partially_supported');
+                            const tone = quotedOnly ? 'warning' : s === 'supported' ? 'success'
                               : (s === 'partially_supported' || s === 'general_knowledge' || s === 'insufficient_evidence') ? 'warning'
                               : 'danger';
-                            const label = {
+                            const label = quotedOnly ? 'Quoted from contract · relevance not checked' : {
                               supported: 'Verified against cited clauses',
                               partially_supported: 'Partly verified',
                               insufficient_evidence: 'Not found in contracts',
@@ -325,7 +330,7 @@ export default function ChatView({
                               error: 'Error',
                             }[s] || s;
                             return (
-                              <span title={msg.answer_mode === 'fallback' ? 'The language model was unavailable; this answer quotes the contract text directly.' : undefined} style={{
+                              <span title={msg.answer_mode === 'fallback' ? 'The language model was unavailable; this answer quotes the contract text directly.' : msg.answer_mode === 'offline' ? 'No language model is configured; this answer quotes the contract text directly.' : undefined} style={{
                                 fontSize: '0.68rem',
                                 fontFamily: 'var(--font-mono)',
                                 color: `var(--signal-${tone}, var(--text-secondary))`,

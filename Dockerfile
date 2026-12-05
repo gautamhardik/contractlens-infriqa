@@ -12,6 +12,9 @@ COPY Data/raw ./Data/raw
 RUN CONTRACTLENS_CACHE_DIR=/app/Data/cache python scripts/build_parse_cache.py
 RUN useradd --create-home --uid 10001 app && mkdir -p /app/Data/uploads && chown -R app /app/Data
 USER app
+# Everything that must outlive the container (uploaded PDFs, their parse and embedding
+# caches, the corpus manifest) lives here. Mount persistent storage at this path.
+VOLUME ["/app/Data/uploads"]
 ENV CONTRACTLENS_ENV=production CONTRACTLENS_DATA_DIR=/app/Data PORT=8000
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\",\"8000\")}/healthz',timeout=4)"

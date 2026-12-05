@@ -24,6 +24,8 @@ Every answer carries a label:
 
 and an `answer_mode`: `llm`, `offline` (no LLM configured), `fallback` (LLM failed; answer quotes the contract) or `structured`.
 
+In `offline` and `fallback` mode the answer is a set of verbatim quotes. `supported` then means only that the quotes are accurate; nothing has checked that they answer the question. The API reports this as `metadata.answers_question_checked: false` and the UI shows "Quoted from contract · relevance not checked" instead of "Verified".
+
 ## Architecture
 
 ```
